@@ -42,7 +42,18 @@ export const api = {
     if (cursor) params.set('cursor', cursor)
     return req(`/api/files?${params}`, { signal })
   },
-  deleteFile: (path) => req(`/api/files?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
+  deleteFile: (path, linkedIds = [], recordOnly = false, stamp) => {
+    const params = new URLSearchParams({ path })
+    if (recordOnly) params.set('record_only', 'true')
+    if (stamp) params.set('stamp', stamp)
+    for (const id of linkedIds) params.append('linked', id)
+    return req(`/api/files?${params}`, { method: 'DELETE' })
+  },
+  removeDuplicates: (selections) => req('/api/files/duplicates/remove', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(selections),
+  }),
   findDuplicates: () => req('/api/files/duplicates', { method: 'POST' }),
   cleanupMissing: () => req('/api/files/cleanup-missing', { method: 'POST' }),
   clearIgnored: () => req('/api/files/clear-ignored', { method: 'POST' }),

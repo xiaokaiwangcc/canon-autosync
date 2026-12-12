@@ -23,6 +23,9 @@ class SyncEngine:
     def __init__(self, config: Config, state: State):
         self.config = config
         self.state = state
+        self.backup_lock = asyncio.Lock()
+        self.active_backup = None
+        self.cleaning_duplicates = False
         self.syncing = False
         self.camera_online = False
         self.camera_files: list[str] = []
@@ -255,7 +258,7 @@ class SyncEngine:
         return target.file_id(href, self.file_versions.get(media_path(href)))
 
     async def sync_once(self) -> dict:
-        if self.syncing:
+        if self.syncing or self.cleaning_duplicates:
             return {"skipped": True, "reason": "正在同步中，已跳过"}
         self._stop_requested = False
         self.syncing = True
@@ -286,13 +289,13 @@ class SyncEngine:
                     log.info("同步已手动停止（已完成 %d/%d）", self.progress["done"], len(pending))
                     return {"stopped": True}
                 try:
+                    self.active_backup = None
                     self.progress["current"] = cam_path
                     version = self.file_versions.get(media_path(cam_path))
                     dest, size, file_id = await self._download(cam, target, cam_path, file_id, version)
                     if dest is None:
                         self.pending_count = max(0, self.pending_count - 1)
                         continue
-                    self.state.mark_synced(file_id, size, dest, href=cam_path, root=target.root)
                     log.info("已备份 %s → %s（%.1f MB）", cam_path, dest, size / 1024 / 1024)
                     if self.pending_count > 0:
                         self.pending_count -= 1
@@ -346,6 +349,7 @@ class SyncEngine:
             self.state.set_error(msg, f"Sync failed ({e}).")
             return {"error": msg}
         finally:
+            self.active_backup = None
             self.progress["current"] = None
             try:
                 await self.state.flush(force=True)
@@ -384,9 +388,10 @@ class SyncEngine:
                 mode, digest = version[2].split(":", 1)
                 if version[0] != size or await run_io(local_sample, temp, size, mode) != digest:
                     raise ValueError("扫描后相机文件已变化，将在下次同步时重新核对")
-            published = await run_io(
-                publish_backup, target, temp, dest, file_id,
-            )
+            async with self.backup_lock:
+                published = await run_io(publish_backup, target, temp, dest, file_id)
+                self.active_backup = str(published)
+                self.state.mark_synced(file_id, size, published, href=href, root=target.root)
             return published, size, file_id
         finally:
             try:
