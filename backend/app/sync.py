@@ -11,7 +11,10 @@ from uuid import uuid4
 
 import httpx
 
-from .backup import BackupTarget, local_sample, matches_legacy_backup, media_path, publish_backup, run_io
+from .backup import (
+    BackupTarget, local_sample, media_path, publish_backup,
+    run_io, unindexed_backups, verified_local_copy,
+)
 from .ccapi import CanonCamera, CameraUnreachable, CapabilityUnsupported, EventPollUnsupported, HeadVersion, SyncStopped
 from .config import APP_VERSION, Config
 from .state import State
@@ -38,6 +41,14 @@ def _legacy_checksum(path, stamp):
 
 def _file_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _unchanged(target, meta, stamp):
+    try:
+        dest = Path(meta["dest"])
+        return not dest.is_symlink() and _file_stamp(target.checked_path(dest).stat()) == stamp
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 class CardChanged(Exception):
@@ -367,7 +378,7 @@ class SyncEngine:
             raise SyncStopped()
         self.scan.update(files=count, current=directory)
 
-    def _backup_index(self, target):
+    def _backup_index(self, target, candidates, full):
         """Index once, so a small check batch never rescans the whole NAS history."""
         records, exclusions = {}, {}
         for key, meta in self.state.snapshot_synced(target.root):
@@ -376,11 +387,24 @@ class SyncEngine:
             except ValueError:
                 continue
             records.setdefault(path, []).append((key, meta))
+        # A fresh FPK may have only the photo directory. Index before deciding
+        # which paths can bypass remote sampling, including mid-scan additions.
+        if not full:
+            candidates = {p: href for p, href in candidates.items() if p not in records}
+        self._recover_paths(target, records, candidates)
         for entry in self.state.ignored_versions(target.root):
             exclusions.setdefault(media_path(entry[1]), []).append(entry)
         # Old exclusions can be opaque IDs without a recoverable path.
         opaque = len(self.state.snapshot_ignored(target.root)) > sum(map(len, exclusions.values()))
         return records, exclusions, opaque
+
+    @staticmethod
+    def _recover_paths(target, records, candidates):
+        if not candidates:
+            return
+        claimed = {Path(m["dest"]) for items in records.values() for _, m in items}
+        for path, meta in unindexed_backups(target, candidates, claimed):
+            records.setdefault(path, []).append((None, meta))
 
     @staticmethod
     def _media_paths(files):
@@ -403,7 +427,8 @@ class SyncEngine:
         observed = self._observed_versions
         self._scan_context = None  # Interrupted scans cannot authorize future reuse.
         self.scan.update(files=len(files), total=len(paths) - len(cached), cached=len(cached))
-        records, exclusions, opaque = await run_io(self._backup_index, target)
+        candidates = {p: href for p, href in paths.items() if p not in cached}
+        records, exclusions, opaque = await run_io(self._backup_index, target, candidates, not cached)
         sample_mode = next((v[2].partition(":")[0] for v in observed.values() if v), None)
         # Separate queues allow new shots to jump ahead of unfinished history.
         fresh, history = deque(), deque()
@@ -450,6 +475,8 @@ class SyncEngine:
                 paths.update(current)
                 self.camera_files = latest
                 self.scan.update(files=len(latest), total=self.scan["total"] + len(additions), current=None)
+                if additions:
+                    await run_io(self._recover_paths, target, records, {p: current[p] for p in additions})
                 fresh.extendleft(reversed(additions))
                 if self._stop_requested:
                     raise SyncStopped()
@@ -502,6 +529,9 @@ class SyncEngine:
             self.scan["current"] = None
             if cached and any(self._version_changed(observed.get(p), v) for p, v in versions.items()):
                 # An old name changed: check every previously reused entry in this round.
+                # A silent card swap can bring back a version whose collision
+                # copy survived reinstall but was not on the previous card.
+                await run_io(self._recover_paths, target, records, paths)
                 remaining = sorted(cached, reverse=True)
                 for path in remaining:
                     del self.file_versions[path]
@@ -522,8 +552,17 @@ class SyncEngine:
                 async with self.backup_lock:
                     if self._stop_requested:
                         raise SyncStopped()
-                    for old, new, meta, version in matches:
-                        self.state.upgrade_version(old, new, meta, version)
+                    if epoch is not self._scan_epoch:
+                        raise CardChanged()
+                    for old, new, meta, version, preserve, stamp in matches:
+                        if stamp is not None and not await run_io(_unchanged, target, meta, stamp):
+                            uncertain.add(media_path(meta["href"]))
+                            continue
+                        linked = self.state.upgrade_version(
+                            old, new, meta, version, source=target.source, preserve=preserve,
+                        )
+                        if linked and old != new:
+                            self.scan["linked"] += 1
             self.file_versions.update(versions)
             transfers, deferred = [], []
             for path in batch:
@@ -600,11 +639,41 @@ class SyncEngine:
             previous = meta.get("file_version")
             if new_id == key and previous is None:
                 # Backfill pre-upgrade IDs while metadata is available.
-                matches.append((key, key, meta, version))
+                matches.append((key, key, meta, version, False, None))
             if self.state.is_synced(new_id) or self.state.is_ignored(new_id):
                 continue
-            if previous and target.file_id(href, previous) != key:
-                continue  # A different camera owns this record.
+            if target.source and meta.get("source") and meta["source"] != target.source:
+                continue  # Never rebind a known different body.
+            if key is None or previous is None or target.file_id(href, previous) != key:
+                # Address hashes are irreversible. Verify the local file instead
+                # of relying on the old IP being available after reinstallation.
+                try:
+                    dest = target.checked_path(Path(meta["dest"]))
+                    stamp = _file_stamp(dest.stat())
+                    if verified_local_copy(target, meta, version):
+                        if isinstance(previous, str) and _legacy_checksum(dest, stamp) != previous:
+                            continue
+                        if key and previous is None and not version[1] and version[2].startswith("prefix:"):
+                            uncertain.add(path)  # A legacy prefix alone cannot identify the old binding.
+                            continue
+                        if isinstance(previous, (list, tuple)) and previous[1] and not version[1]:
+                            version = (version[0], previous[1], version[2])
+                            versions[path] = version
+                            new_id = target.file_id(href, version)
+                        # With no serial keep the former address binding too, unless
+                        # this is an upgrade of the current address's own ID.
+                        owned = key == target.file_id(href)
+                        if key and not target.source and previous is None and version[2].startswith("head:"):
+                            prefix = local_sample(Path(meta["dest"]), version[0], "prefix")
+                            if prefix:
+                                owned = owned or key == target.file_id(href, (*version[:2], "prefix:" + prefix))
+                        matches.append((key, new_id, meta, version, not (target.source or owned), stamp))
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError, RuntimeError):
+                    uncertain.add(path)
+                continue
+            stamp = None
             if isinstance(previous, (list, tuple)):
                 if previous[1] and version[1] and previous[1] != version[1]:
                     continue
@@ -622,32 +691,18 @@ class SyncEngine:
                     # Keep the stronger dated identity through a temporary info outage.
                     versions[path] = tuple(previous)
                     continue
-            elif key == target.file_id(href) and version[1]:
-                if not matches_legacy_backup(target, meta, version):
-                    continue
             else:
-                # Older full-download fallbacks stored only a hash-derived ID.
-                # Prove ownership locally instead of fetching the camera original.
+                # Full-download fallback records carry the NAS checksum.
                 try:
                     dest = target.checked_path(Path(meta["dest"]))
-                    mode, digest = version[2].split(":", 1)
-                    if dest.stat().st_size != version[0] or local_sample(dest, version[0], mode) != digest:
+                    stamp = _file_stamp(dest.stat())
+                    if not verified_local_copy(target, meta, version):
                         continue
-                    if mode == "head" and version[1] and previous is None:
-                        old = (version[0], version[1], "prefix:" + local_sample(dest, version[0], "prefix"))
-                        if target.file_id(href, old) == key:
-                            matches.append((key, new_id, meta, version))
-                            continue
-                    checksum = _legacy_checksum(dest, _file_stamp(dest.stat()))
-                    if target.file_id(href, checksum) != key:
-                        # Pre-upgrade dated IDs cannot be reconstructed without a date.
-                        # Never claim a different camera's record or download to compare.
-                        if not version[1] and previous is None:
-                            uncertain.add(path)
+                    if _legacy_checksum(dest, stamp) != previous:
                         continue
                 except (OSError, ValueError, RuntimeError):
                     continue
-            matches.append((key, new_id, meta, version))
+            matches.append((key, new_id, meta, version, False, stamp))
         for key, href, previous in exclusions:
             if target.file_id(href, previous) != key:
                 continue
@@ -669,7 +724,7 @@ class SyncEngine:
         self._stop_requested = False
         self.syncing = True
         self.phase = "scanning"
-        self.scan = {"files": None, "total": 0, "done": 0, "cached": 0, "current": None}
+        self.scan = {"files": None, "total": 0, "done": 0, "cached": 0, "linked": 0, "current": None}
         config = self.config
         self.progress = {"current": None, "done": 0, "total": 0}
         try:
@@ -848,7 +903,8 @@ class SyncEngine:
             async with self.backup_lock:
                 published = await run_io(publish_backup, target, temp, dest, file_id)
                 self.active_backup = str(published)
-                self.state.mark_synced(file_id, size, published, href=href, root=target.root, version=version)
+                self.state.mark_synced(file_id, size, published, href=href, root=target.root,
+                                       version=version, source=target.source)
             return published, size, file_id
         finally:
             try:
