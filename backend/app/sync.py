@@ -23,7 +23,6 @@ from .scan_cache import invalidate_checkpoint, read_checkpoint, save_checkpoint
 log = logging.getLogger("sync")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".cr3", ".cr2", ".heif", ".hif", ".mp4", ".mov"}
-REVIEW_INTERVAL = 300
 REVIEW_BATCH = 3
 REVIEW_SECONDS = 2.0
 CHECK_BATCH = 16
@@ -293,9 +292,12 @@ class SyncEngine:
         self._scan_reason = reason
         self._announced = set()
         self._storage_event = False
+        self._storage_reviewed = False
+        self._modified = set()
+        self._unlocated_change = False
+        self._listing = set()
         self._review_pending = set()
         self._scan_epoch = object()
-        self._last_review = None
         self._scan_context = None
         self._probe_seconds = 0.0
         self._observed_versions = {}
@@ -304,36 +306,43 @@ class SyncEngine:
         # CCAPI doesn't guarantee a card serial. Separate stable fields from
         # counters which normally change when a photo is added.
         cards = (self.camera_info["storage"] or {}).get("storagelist") or []
+        cards = sorted((card for card in cards if isinstance(card, dict)), key=lambda card: str(card.get("name")))
         identity = tuple(tuple(card.get(k) for k in ("name", "maxsize", "serialnumber", "id", "label"))
                          for card in cards)
         counters = tuple((card.get("spacesize"), card.get("contentsnumber")) for card in cards)
         return (target, identity), counters
 
     @staticmethod
-    def _consistent_growth(previous, current, added):
-        if previous is None or previous[0] != current[0]:
+    def _card_changed(previous, current):
+        if previous is None:
             return False
-        before, after = previous[1], current[1]
-        if before != after:
-            if not added:
-                return False
-            # Appending photos cannot increase free space or reduce a slot's
-            # file count. A count delta inconsistent with the new paths also
-            # warrants a full check, even if every old filename is still there.
-            try:
-                growth = 0
-                for (free, count), (new_free, new_count) in zip(before, after):
-                    if free != new_free and int(new_free) > int(free):
-                        return False
-                    delta = int(new_count) - int(count)
-                    if delta < 0:
-                        return False
-                    growth += delta
-                if growth != added:
-                    return False
-            except (TypeError, ValueError, OverflowError):
-                return False
-        return True
+        (target, old), _ = previous
+        (new_target, new), _ = current
+        if target != new_target:
+            return True
+        if not new:
+            return False
+        if not old:
+            return any(card[2] for card in new)
+        # Treat numeric and string representations of the same capacity/ID equally.
+        return len(old) != len(new) or any(
+            str(a) != str(b) and b not in (None, "") and (a not in (None, "") or i == 2)
+            for before, after in zip(old, new)
+            for i, (a, b) in enumerate(zip(before, after))
+        )
+
+    @staticmethod
+    def _retain_card_info(previous, current):
+        if previous is None or previous[0][0] != current[0][0]:
+            return current
+        (target, cards), counters = current
+        if not cards:
+            return previous
+        old = previous[0][1]
+        if len(cards) == len(old):
+            cards = tuple(tuple(a if b in (None, "") else b for a, b in zip(before, after))
+                          for before, after in zip(old, cards))
+        return (target, cards), counters
 
     def _probe_limit(self, count):
         if self._probe_seconds <= 0:
@@ -373,19 +382,14 @@ class SyncEngine:
                 break
         return versions, observed, recovered
 
-    def _reuse_versions(self, target, paths, context, now, restoring):
+    def _reuse_versions(self, target, paths, restoring):
         old = self.file_versions
-        if not old.keys() <= paths.keys():
-            self._scan_reason = "directoryChanged"
-            return {}  # Removed paths, card format or replacement.
-        if not restoring and not self._consistent_growth(self._scan_context, context, len(paths) - len(old)):
-            if self._scan_context is not None:
-                self._scan_reason = "cardCountersChanged"
+        if not restoring and self._scan_context is None:
             return {}
         reusable = {}
         # Freshly checked paths move to the end, including across restarts.
         for path, version in old.items():
-            if not isinstance(version, tuple):
+            if path not in paths or not isinstance(version, tuple):
                 continue
             key = target.file_id(paths[path], version)
             if self.state.is_synced(key) or self.state.is_ignored(key):
@@ -401,19 +405,16 @@ class SyncEngine:
                 probes.add(path)
             for path in probes:
                 reusable.pop(path)
-        elif self._last_review is not None and now - self._last_review >= REVIEW_INTERVAL:
-            for path in list(reusable)[:self._probe_limit(REVIEW_BATCH)]:
-                del reusable[path]
         return reusable
 
     def _has_card_serial(self):
         cards = (self.camera_info["storage"] or {}).get("storagelist") or []
-        if len(cards) != 1:
+        if len(cards) != 1 or not isinstance(cards[0], dict):
             return False
         serial = cards[0].get("serialnumber")
         return isinstance(serial, str) and bool(serial.strip().strip("0"))
 
-    def _plan_event_checks(self, paths, context, cached, rotation_due):
+    def _plan_event_checks(self, paths, context, cached, restoring):
         """Remove due paths from this poll's skip set, keeping old samples for comparison."""
         announced, self._announced = self._announced, set()
         storage_event, self._storage_event = self._storage_event, False
@@ -421,24 +422,38 @@ class SyncEngine:
         # notification. Verify the named files even when the listing is unchanged.
         for path in announced:
             cached.pop(path, None)
-        if storage_event and cached:
-            additions = paths.keys() - self.file_versions.keys()
-            before = self._scan_context[1] if self._scan_context else ()
-            after = context[1]
-            if additions and (len(before) != 1 or len(after) != 1
-                              or before[0][1] == after[0][1]
-                              or before[0][0] is None or after[0][0] is None):
-                # New paths with contradictory counters are a strong swap signal.
-                cached.clear()
-                self.scan["reason"] = "cardEvent"
-            elif additions and not self._has_card_serial():
-                # Count and free space alone cannot identify a card.
+        additions = paths.keys() - self._listing
+        removed = self._listing - paths.keys()
+        self.scan.update(added=len(additions), removed=len(removed))
+        if additions or removed:
+            self._storage_reviewed = False
+        if removed and not additions and (len(removed) == 1 or removed <= announced):
+            self.scan["reason"] = "pathsRemoved"
+            self._storage_reviewed = True
+        elif removed:
+            storage_event = True
+        if additions and self._scan_context and not removed:
+            before, after = self._scan_context[1], context[1]
+            for (free, _), (new_free, _) in zip(before, after):
+                try:
+                    if int(new_free) > int(free):
+                        storage_event = True
+                except (TypeError, ValueError):
+                    continue
+        needs_review = self._unlocated_change or not self._has_card_serial()
+        self._unlocated_change = False
+        if cached and storage_event and not self._storage_reviewed and needs_review:
+            # Identical notifications carry no generation or transaction ID.
+            # Accumulate work once for this listing, even across a restart.
+            if not self._review_pending:
                 self._review_pending.update(cached)
-            elif not additions and not self._review_pending:
-                # A repeated notification must not refill a review in progress.
-                self._review_pending.update(cached)
+            self._storage_reviewed = True
+            self.scan["reason"] = "storageReview"
+        elif announced & paths.keys() and not additions:
+            self.scan["reason"] = "namedChange"
+        self._listing = set(paths)
         self._review_pending.intersection_update(cached)
-        if self._review_pending and not rotation_due:
+        if self._review_pending and not restoring:
             due = [p for p in cached if p in self._review_pending]
             if storage_event and len(due) >= 3:
                 ordered = sorted(due)
@@ -511,10 +526,20 @@ class SyncEngine:
         index = None
         restoring = False
         self.scan.update(files=len(files), total=len(paths))
-        if automatic and self._restore_allowed and target.source and paths:
-            checkpoint, self._review_pending = await run_io(
-                read_checkpoint, target, paths, context, self.state, self._consistent_growth,
+        if automatic and self._restore_allowed and target.source:
+            checkpoint, pending, previous, reviewed = await run_io(
+                read_checkpoint, target, paths, self.state,
             )
+            if epoch is not self._scan_epoch:
+                raise CardChanged()
+            self._review_pending = pending
+            self._storage_reviewed = reviewed
+            self.file_versions = {}
+            self._scan_context = previous
+            self._listing = set(checkpoint)
+            if self._card_changed(previous, context):
+                checkpoint = {}
+                self._scan_reason = "cardIdentityChanged"
             if checkpoint:
                 self.phase = "matching"
                 index = await run_io(self._backup_index, target, paths, True)
@@ -535,39 +560,57 @@ class SyncEngine:
                 self.file_versions = versions
                 self._observed_versions = samples
                 restoring = bool(versions)
+                if not self._has_card_serial() and not self._review_pending:
+                    self._review_pending.update(versions)
         self._restore_allowed = False
-        cached = self._reuse_versions(target, paths, context, last_listing, restoring) if automatic else {}
+        if self._card_changed(self._scan_context, context):
+            self.file_versions = {}
+            self._observed_versions = {}
+            self._review_pending.clear()
+            self._storage_reviewed = False
+            self._scan_reason = "cardIdentityChanged"
+        else:
+            context = self._retain_card_info(self._scan_context, context)
+        cached = self._reuse_versions(target, paths, restoring) if automatic else {}
         if automatic and paths and not cached and not restoring:
             self.scan["reason"] = self._scan_reason or "noReusableCache"
             log.info("整卡核对 %d 项，原因 %s", len(paths), self.scan["reason"])
+        change_reason = self._scan_reason
         self._scan_reason = None
-        rotation_due = restoring or not cached or (
-            self._last_review is not None and last_listing - self._last_review >= REVIEW_INTERVAL
-        )
-        self._plan_event_checks(paths, context, cached, rotation_due)
-        checkpoint_invalid = self.scan.get("reason") in {"cardEvent", "directoryChanged", "cardCountersChanged"}
-        if target.source and checkpoint_invalid:
+        new_paths = paths.keys() - self._listing if self._listing else set()
+        modified, self._modified = self._modified, set()
+        self._plan_event_checks(paths, context, cached, restoring)
+        if change_reason:
+            self.scan["reason"] = change_reason
+        if target.source and (change_reason or not automatic):
             await run_io(invalidate_checkpoint, target)
         observed = self._observed_versions
-        self._scan_context = None  # Interrupted scans cannot authorize future reuse.
+
         self.scan.update(total=len(paths) - len(cached), cached=len(cached), restored=restoring)
         if index is None:
             candidates = {p: href for p, href in paths.items() if p not in cached}
-            index = await run_io(self._backup_index, target, candidates, not cached)
+            index = await run_io(self._backup_index, target, candidates, not cached) if candidates else ({}, {}, False)
         records, exclusions, opaque = index
         sample_mode = next((v[2].partition(":")[0] for v in observed.values() if v), None)
         # Separate queues allow new shots to jump ahead of unfinished history.
         fresh, history = deque(), deque()
         for path in sorted(paths, reverse=True):
             if path not in cached:
-                queue = history if path in records or path in exclusions else fresh
-                queue.append(path)
+                if path in new_paths or (path not in records and path not in exclusions):
+                    fresh.append(path)
+                else:
+                    history.append(path)
 
+        if epoch is not self._scan_epoch:
+            raise CardChanged()
         # Keep the rotation order separate from the descending display order.
         self.camera_files = files
         self.file_versions = dict(cached)
-        self._observed_versions = {p: observed[p] for p in cached}
+        self._observed_versions = {p: v for p, v in observed.items() if p in paths}
+        self._scan_context = context
         self.pending_count = 0
+        if target.source and (fresh or history):
+            await self._save_scan(target)
         # Yield each new path immediately. Old paths share a connection per
         # bounded batch; the caller drains each batch before checking the next.
         burst = 0
@@ -588,18 +631,28 @@ class SyncEngine:
                 await self._refresh_storage(cam, self.camera_info)
                 updated = self._card_context(target)
                 unexpected_removal = (paths.keys() - current.keys()) - removed
-                if (unexpected_removal or context[0] != updated[0]
-                        or (removed & current.keys())
-                        or (not removed and not self._consistent_growth(context, updated, len(additions)))):
-                    # Discard the old queue and let the automatic loop obtain a
-                    # fresh full listing instead of transferring stale paths.
-                    if target.source and not checkpoint_invalid:
+                if (self._card_changed(context, updated) or (removed & current.keys())
+                        or len(unexpected_removal) > max(1, len(paths) // 2)):
+                    if target.source:
                         await run_io(invalidate_checkpoint, target)
+                    self.invalidate_scan(reason="directoryReplaced" if unexpected_removal else "cardIdentityChanged")
                     raise CardChanged()
-                context = updated
-                # Only add paths seen for the first time this round. Never
-                # requeue a failure or a file already removed after transfer.
-                paths.update(current)
+                context = self._retain_card_info(context, updated)
+                self._scan_context = context
+                if unexpected_removal:
+                    fresh = deque(p for p in fresh if p in current)
+                    history = deque(p for p in history if p in current)
+                    for p in unexpected_removal:
+                        cached.pop(p, None)
+                        self.file_versions.pop(p, None)
+                        self._observed_versions.pop(p, None)
+                    self._review_pending.intersection_update(current)
+                    self.scan.update(cached=len(cached), review_pending=len(self._review_pending))
+                    self.scan["removed"] += len(unexpected_removal)
+                    self.scan["total"] = self.scan["done"] + len(fresh) + len(history)
+                paths = current
+                self._listing = set(current)
+                self.scan["added"] += len(additions)
                 self.camera_files = latest
                 self.scan.update(files=len(latest), total=self.scan["total"] + len(additions), current=None)
                 if additions:
@@ -607,6 +660,8 @@ class SyncEngine:
                 fresh.extendleft(reversed(additions))
                 if self._stop_requested:
                     raise SyncStopped()
+            if not fresh and not history:
+                break
             # Bound starvation if new shots keep arriving faster than Wi-Fi.
             if fresh and (not history or burst < PRIORITY_BURST):
                 batch = [fresh.popleft()]
@@ -655,24 +710,20 @@ class SyncEngine:
             if self._stop_requested:
                 raise SyncStopped()
             self.scan["current"] = None
-            changed = any(self._version_changed(observed.get(p), v) for p, v in versions.items())
-            # A manual scan has no skipped paths, but the previous checkpoint
-            # could still hide a replacement if the download is interrupted.
-            if changed and not checkpoint_invalid:
-                checkpoint_invalid = True
+            unexpected_change = any(
+                p not in modified and self._version_changed(observed.get(p), v) for p, v in versions.items()
+            )
+            if unexpected_change and cached and not self._has_card_serial():
+                # New evidence invalidates every unchecked proof for this card.
                 if target.source:
                     await run_io(invalidate_checkpoint, target)
-            if changed and cached:
-                # An old name changed: check every previously reused entry in this round.
-                # A silent card swap can bring back a version whose collision
-                # copy survived reinstall but was not on the previous card.
-                await run_io(self._recover_paths, target, records, paths)
                 remaining = sorted(cached, reverse=True)
                 for path in remaining:
                     del self.file_versions[path]
-                    del self._observed_versions[path]
+                    self._observed_versions.pop(path, None)
                 history.extend(remaining)
                 cached = {}
+                await run_io(self._recover_paths, target, records, paths)
                 self._review_pending.clear()
                 self.scan.update(total=len(paths), cached=0, restored=False, reason="sampleMismatch", review_pending=0)
                 log.info("旧文件样本变化，扩大至整卡核对 %d 项", len(paths))
@@ -721,18 +772,19 @@ class SyncEngine:
                     else:
                         reason = "verification_mismatch"
                     transfers.append((href, key, local_probe, reason))
-            # A manual scan immediately after startup has no in-memory samples.
-            # A new transfer for an existing name still invalidates the old listing.
-            if reviewing and transfers and target.source and not checkpoint_invalid:
-                await run_io(invalidate_checkpoint, target)
-                checkpoint_invalid = True
             if epoch is not self._scan_epoch:
                 raise CardChanged()
             yield transfers, deferred
         if epoch is not self._scan_epoch:
             raise CardChanged()
-        if rotation_due or not cached:
-            self._last_review = last_listing
+        if removed:
+            deleted_hrefs = {paths.get(p) for p in removed}
+            self.camera_files = [href for href in self.camera_files if href not in deleted_hrefs]
+            self._listing.difference_update(removed)
+            for path in removed:
+                self.file_versions.pop(path, None)
+                self._observed_versions.pop(path, None)
+            self.scan["files"] = len(self.camera_files)
         self._scan_context = context
 
     async def read_versions(self, cam, files, *, sync_batch=False):
@@ -872,11 +924,15 @@ class SyncEngine:
     async def sync_once(self, *, automatic=False) -> dict:
         if self.syncing or self.cleaning_duplicates:
             return {"skipped": True, "reason": "正在同步中，已跳过"}
+        if automatic and self.state.sync_paused:
+            return {"skipped": True, "reason": "paused"}
         self._stop_requested = False
         self.syncing = True
         self.phase = "scanning"
         self.scan = {"files": None, "total": 0, "done": 0, "cached": 0, "linked": 0, "current": None}
         config = self.config
+        target = None
+        checkpoint_epoch = self._scan_epoch
         self.progress = {"current": None, "done": 0, "total": 0}
         try:
             health_error = await self._guard_health()
@@ -888,10 +944,19 @@ class SyncEngine:
             target = self.backup_target()
             cam = self.camera()
             files = await cam.list_all_files(on_directory=self._directory_progress)
+            if checkpoint_epoch is not self._scan_epoch:
+                raise CardChanged()
             removed = set()
             failed: list[tuple[str, str]] = []
             deleted = delete_failed = unverified = 0
+            checkpoint_at = asyncio.get_running_loop().time()
             async for transfers, deferred in self._scan_batches(cam, target, files, automatic, removed):
+                if target.source and asyncio.get_running_loop().time() - checkpoint_at >= 30:
+                    await self.state.flush(force=True)
+                    if checkpoint_epoch is not self._scan_epoch:
+                        raise CardChanged()
+                    await self._save_scan(target)
+                    checkpoint_at = asyncio.get_running_loop().time()
                 self.pending_count += len(deferred) + len(transfers)
                 unverified += len(deferred)
                 failed.extend((href, "无法核对相机文件") for href in deferred)
@@ -992,18 +1057,15 @@ class SyncEngine:
             return {"error": msg}
         finally:
             self.active_backup = None
-            if self.phase != "saving":
-                self.invalidate_scan()
             self.scan["current"] = None
             self.progress["current"] = None
             try:
                 await self.state.flush(force=True)
                 # A completed listing can contain failed transfers. The checkpoint
                 # excludes their versions so those paths alone are retried.
-                if (self.phase == "saving" and self._scan_context and target.source
-                        and self.scan["done"] and not removed):
-                    await run_io(save_checkpoint, target, self._scan_context,
-                                 self.file_versions, self._observed_versions, self.state, self._review_pending)
+                if (target and target.source and self._scan_context and checkpoint_epoch is self._scan_epoch
+                        and (self.scan["done"] or self.scan.get("removed") or self.scan.get("added"))):
+                    await self._save_scan(target)
             except OSError as error:
                 log.exception("同步记录保存失败")
                 self.state.set_error(f"同步记录保存失败：{error}", f"Could not save sync state ({error}).")
@@ -1015,6 +1077,10 @@ class SyncEngine:
                     self.phase = "incomplete"
                 else:
                     self.phase = "complete"
+
+    async def _save_scan(self, target):
+        await run_io(save_checkpoint, target, self._scan_context, self.file_versions, self._observed_versions,
+                     self.state, self._review_pending, self._storage_reviewed)
 
     async def _download(self, cam: CanonCamera, target: BackupTarget, href: str, file_id: str, version, local_probe=None) -> tuple[Path | None, int, str]:
         dest = target.root / media_path(href)
@@ -1081,29 +1147,36 @@ class SyncEngine:
         )
 
     def _handle_card_event(self, events):
-        additions = set()
-        storage_changed = False
         for name, value in events.items():
             key = name.lower()
-            if key == "storagechanged" and value is True:
-                storage_changed = True
+            if not value or (isinstance(value, str) and value.lower() in {"false", "0"}):
                 continue
-            if any(word in key for word in ("storage", "card", "deleted", "changedcontents", "modifiedcontents")):
-                self.invalidate_scan(reason="cardEvent")
+            if key in {"cardchanged", "cardremoved", "cardinserted", "cardformatted", "storageformatted",
+                       "storageremoved", "storageadded"}:
+                self.invalidate_scan(reason="cardIdentityChanged")
                 return
-            if key == "addedcontents":
-                try:
-                    if not isinstance(value, list) or not all(isinstance(href, str) for href in value):
-                        raise ValueError("Invalid addedcontents")
-                    additions.update(media_path(href) for href in value)
-                except ValueError:
-                    self.invalidate_scan(reason="cardEvent")
-                    return
-        if self.syncing and (storage_changed or additions):
-            self.invalidate_scan(reason="cardEvent")
-            return
-        self._announced.update(additions)
-        self._storage_event |= storage_changed
+            if key in {"addedcontents", "changedcontents", "modifiedcontents", "deletedcontents"}:
+                names = set()
+                items = [value]
+                while items:
+                    item = items.pop()
+                    if isinstance(item, dict):
+                        items.append(item.get("path"))
+                    elif isinstance(item, list):
+                        items.extend(item)
+                    elif isinstance(item, str):
+                        try:
+                            names.add(media_path(item))
+                        except ValueError:
+                            pass
+                self._announced.update(names)
+                if key in {"modifiedcontents", "changedcontents"}:
+                    self._modified.update(names)
+                    self._unlocated_change |= not names
+                if not names:
+                    self._storage_event = True
+            elif "storage" in key or "card" in key:
+                self._storage_event = True
 
     async def _event_wait(self) -> bool:
         """事件驱动等待：收到相机事件返回 True；超过兜底间隔无事件返回 False（触发扫描）。"""
@@ -1121,7 +1194,10 @@ class SyncEngine:
             while time.monotonic() < deadline and not self._config_changed.is_set():
                 started = time.monotonic()
                 try:
-                    events = await cam.event_poll(client=poll_client)
+                    async with asyncio.timeout(deadline - time.monotonic()):
+                        events = await cam.event_poll(client=poll_client)
+                except TimeoutError:
+                    break
                 except EventPollUnsupported:
                     log.info("相机不支持事件轮询，降级为定时扫描")
                     self.sync_mode = "poll"
@@ -1139,10 +1215,16 @@ class SyncEngine:
                     return False
                 if events:
                     self._handle_card_event(events)
+                    if self._scan_reason == "cardIdentityChanged":
+                        target = self.backup_target()
+                        if target.source:
+                            await run_io(invalidate_checkpoint, target)
                     log.info("收到相机事件（%s），立即触发同步", ",".join(events))
                     return True
                 # 相机仍未挂起长轮询、立即返回空响应时：限速到约 1 次/秒，避免空转打满相机
                 await asyncio.sleep(max(0.0, 1.0 - (time.monotonic() - started)))
+        if not self._review_pending:
+            self._storage_reviewed = False
         return False
 
     async def _loop(self):
@@ -1182,6 +1264,13 @@ class SyncEngine:
     def request_stop(self) -> None:
         """请求停止当前同步（前端「停止同步」按钮触发，下一数据块到达时生效）。"""
         self._stop_requested = True
+        self.state.set_sync_paused(True)
+
+    async def resume(self):
+        if self.syncing or self.cleaning_duplicates:
+            return {"skipped": True, "reason": "busy"}
+        self.state.set_sync_paused(False)
+        return await self.sync_once(automatic=True)
 
     def start(self):
         self._task = asyncio.create_task(self._loop())
@@ -1239,7 +1328,8 @@ class SyncEngine:
             "delete_after_sync": self.config.delete_after_sync,
             "poll_interval": self.config.poll_interval,
             "syncing": self.syncing,
-            "phase": self.phase,
+            "phase": "stopped" if self.state.sync_paused and not self.syncing else self.phase,
+            "sync_paused": self.state.sync_paused,
             "scan": dict(self.scan),
             "progress": dict(self.progress),
             "camera_file_count": self.scan.get("files") if self.syncing else len(self.camera_files),

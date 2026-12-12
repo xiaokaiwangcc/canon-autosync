@@ -129,7 +129,8 @@ Run `./fpk/build.sh` with `fnpack` available to build the frontend and package t
 | GET | `/api/status` | Camera status, sync progress, and counts |
 | GET / POST | `/api/config` | Read or save configuration |
 | POST | `/api/sync` | Start a sync |
-| POST | `/api/sync/stop` | Request a stop for the current sync |
+| POST | `/api/sync/stop` | Stop the current sync and pause automatic sync |
+| POST | `/api/sync/resume` | Resume incremental sync |
 | POST | `/api/reconnect` | Retry the camera connection |
 | GET | `/api/files` | Search backup filenames with `q` and paginate with `cursor` or `offset` plus `limit` |
 | DELETE | `/api/files?path=` | Delete a backup record and its file on the NAS |

@@ -37,41 +37,41 @@ def _version(value):
     return tuple(value)
 
 
-def read_checkpoint(target, paths, context, state, consistent):
+def read_checkpoint(target, paths, state):
     """Resolve saved names only through the live listing. Keep insertion order as the cursor."""
     try:
         db = _database(target)
         if not db.exists():
-            return _bootstrap(target, paths, state), set()
+            return _bootstrap(target, paths, state), set(), None, False
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             conn.execute("PRAGMA trusted_schema=OFF")
             record = conn.execute("SELECT payload, digest FROM scans WHERE camera=?", (_key(target),)).fetchone()
         if record is None:
-            return {}, set()
+            return {}, set(), None, False
         payload, digest = record
         if hashlib.sha256(payload.encode()).hexdigest() != digest:
             raise ValueError("Invalid cache checksum")
         data = json.loads(payload)
         if data["schema"] != _SCHEMA:
-            return {}, set()
+            return {}, set(), None, False
         identity = tuple(tuple(card) for card in data["cards"])
         counters = tuple(tuple(card) for card in data["counters"])
         previous = ((target, identity), counters)
         rows = data["files"]
-        if not consistent(previous, context, len(paths) - len(rows)):
-            return {}, set()
         live = {path.as_posix(): path for path in paths}
         ordered = {}
         for name, version, observed in rows:
-            if name not in live or live[name] in ordered:
-                return {}, set()
+            if name not in live:
+                continue
+            if live[name] in ordered:
+                return {}, set(), None, False
             ordered[live[name]] = (_version(version), _version(observed))
         # Older checkpoints without a pending review remain compatible.
-        pending = {live[name] for name in data.get("review", [])}
-        return ordered, pending
+        pending = {live[name] for name in data.get("review", []) if name in live}
+        return ordered, pending, previous, bool(data.get("storage_reviewed"))
     except (OSError, sqlite3.Error, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as error:
         log.warning("无法读取目录缓存，将重新核对：%s", error)
-        return {}, set()
+        return {}, set(), None, False
 
 
 def _bootstrap(target, paths, state):
@@ -111,10 +111,11 @@ def invalidate_checkpoint(target):
         log.warning("无法使旧目录缓存失效：%s", error)
 
 
-def save_checkpoint(target, context, versions, observed, state, pending):
+def save_checkpoint(target, context, versions, observed, state, pending, storage_reviewed):
     try:
         rows = []
-        for path, value in versions.items():
+        for path in dict.fromkeys((*versions, *observed)):
+            value = versions.get(path)
             version = _version(value)
             if version:
                 key = target.file_id("/ccapi/ver100/contents/" + path.as_posix(), version)
@@ -122,6 +123,7 @@ def save_checkpoint(target, context, versions, observed, state, pending):
                     version = None
             rows.append((path.as_posix(), version, _version(observed.get(path))))
         payload = json.dumps({"schema": _SCHEMA, "saved_at": time.time(), "cards": context[0][1],
+                              "storage_reviewed": storage_reviewed,
                               "review": [p.as_posix() for p in versions if p in pending],
                               "counters": context[1], "files": rows}, separators=(",", ":"))
         _write_record(target, payload)

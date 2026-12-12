@@ -38,6 +38,16 @@ class State:
         self._destinations = Counter((m["root"], m["dest"]) for m in self._data["synced"].values())
         self._synced_counts = Counter(root for root, _ in self._destinations)
 
+    @property
+    def sync_paused(self):
+        with self._lock:
+            return self._data.get("sync_paused", False)
+
+    def set_sync_paused(self, value):
+        with self._lock:
+            self._data["sync_paused"] = value
+            self._schedule_flush()
+
     def _count_destination(self, root, dest, change):
         key = (root, dest)
         if not self._destinations[key]:

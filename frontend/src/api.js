@@ -34,6 +34,7 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
   sync: () => req('/api/sync', { method: 'POST' }),
+  resumeSync: () => req('/api/sync/resume', { method: 'POST' }),
   stopSync: () => req('/api/sync/stop', { method: 'POST' }),
   reconnect: () => req('/api/reconnect', { method: 'POST' }),
   files: (offset = 0, limit = 100, { q, cursor, signal, transfersOnly } = {}) => {

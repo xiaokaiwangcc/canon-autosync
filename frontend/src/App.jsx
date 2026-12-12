@@ -400,7 +400,7 @@ function ProgressLine({ label, done, total, hint }) {
   )
 }
 
-function SyncProgress({ status, onSync, onStop }) {
+function SyncProgress({ status, onSync, onStop, onResume }) {
   const { t } = useLanguage()
   const { progress, syncing, phase, scan = {} } = status
   const current = scan.current || progress.current
@@ -427,7 +427,10 @@ function SyncProgress({ status, onSync, onStop }) {
         {syncing ? (
           <button className="ghost" onClick={onStop} disabled={phase === 'saving'}>{t('stopSync')}</button>
         ) : (
-          <button onClick={onSync} disabled={!status.camera_online}>{t('syncNow')}</button>
+          <div className="row">
+            {status.sync_paused && <button onClick={onResume} disabled={!status.camera_online}>{t('resumeSync')}</button>}
+            <button onClick={onSync} disabled={!status.camera_online}>{t('syncNow')}</button>
+          </div>
         )}
       </div>
       {syncing && stalled && (
@@ -436,6 +439,7 @@ function SyncProgress({ status, onSync, onStop }) {
       {scan.files != null && (
         <div className="muted">{phase === 'scanning' ? t('filesFound', { files: scan.files })
           : t('scanSummary', { files: scan.files, cached: scan.cached })}
+          {(scan.added > 0 || scan.removed > 0) && <> · {t('pathDelta', scan)}</>}
           {scan.restored && scan.cached > 0 && <> · {t('cacheRestored')}</>}
           {scan.review_pending > 0 && <> · {t('reviewPending', { count: scan.review_pending })}</>}
           {scan.reason && <> · {t(scan.reason)}</>}
@@ -454,7 +458,7 @@ function SyncProgress({ status, onSync, onStop }) {
         <div className="muted">{t(`reason_${progress.reason}`)}</div>}
       <div className="muted sync-footer">
         {t('backupFolder')} <span className="mono">{status.nas_path}</span>
-        {status.auto_sync && <><span className="foot-dot on" style={{ marginLeft: 10 }} />{modeText}</>}
+        {status.auto_sync && !status.sync_paused && <><span className="foot-dot on" style={{ marginLeft: 10 }} />{modeText}</>}
         {!status.auto_sync && <> · {t('autoSyncOff')}</>}
         {status.delete_after_sync && <> · {t('deleteAfterSyncOn')}</>}
       </div>
@@ -1617,6 +1621,11 @@ export default function App() {
     refresh()
   }
 
+  const resumeSync = async () => {
+    await api.resumeSync().catch(() => {})
+    refresh()
+  }
+
   const stopSync = async () => {
     await api.stopSync().catch(() => {})
     refresh()
@@ -1662,7 +1671,7 @@ export default function App() {
             <InfoCards status={status} />
             <Stats status={status} />
             <div className="bottom-grid">
-              <SyncProgress status={status} onSync={syncNow} onStop={stopSync} />
+              <SyncProgress status={status} onSync={syncNow} onStop={stopSync} onResume={resumeSync} />
               <RecentTransfers />
             </div>
           </>

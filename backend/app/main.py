@@ -223,9 +223,15 @@ async def trigger_sync():
     return await engine.sync_once()
 
 
+@app.post("/api/sync/resume")
+async def resume_sync():
+    return await engine.resume()
+
+
 @app.post("/api/sync/stop")
 async def stop_sync():
     engine.request_stop()
+    await save_state()
     return {"ok": True}
 
 
