@@ -18,11 +18,13 @@ from .backup import (
 from .ccapi import CanonCamera, CameraUnreachable, CapabilityUnsupported, EventPollUnsupported, HeadVersion, SyncStopped
 from .config import APP_VERSION, Config
 from .state import State
+from .scan_cache import read_checkpoint, save_checkpoint
 
 log = logging.getLogger("sync")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".cr3", ".cr2", ".heif", ".hif", ".mp4", ".mov"}
-VERIFY_ROUNDS = 20
+REVIEW_INTERVAL = 300
+REVIEW_BATCH = 3
 REVIEW_SECONDS = 2.0
 CHECK_BATCH = 16
 PRIORITY_BURST = 8
@@ -66,7 +68,7 @@ class SyncEngine:
         self.camera_online = False
         self.phase = "idle"
         self.scan = {}
-        self.invalidate_scan()
+        self.invalidate_scan(restore=True)
         self.camera_files: list[str] = []
         self.file_versions = {}
         self.progress = {"current": None, "done": 0, "total": 0}
@@ -99,7 +101,7 @@ class SyncEngine:
         return self._camera_client
 
     def apply_config(self, config: Config) -> None:
-        self.invalidate_scan()
+        self.invalidate_scan(restore=True)
         self.phase = "idle"
         self.scan = {}
         self.progress = {"current": None, "done": 0, "total": 0}
@@ -123,7 +125,7 @@ class SyncEngine:
                 return False
             self.camera_online = True
             if not was_online:
-                self.invalidate_scan()
+                self.invalidate_scan(restore=True)
                 log.info("相机已连接：%s:%s", self.config.camera_ip, self.config.camera_port)
             if not was_online and self.state.last_error:
                 self.state.set_error(None)  # 恢复连接后清除错误提示
@@ -161,7 +163,7 @@ class SyncEngine:
 
     async def reconnect(self) -> bool:
         """立即重连相机并刷新设备信息（由前端重试按钮触发）。"""
-        self.invalidate_scan()
+        self.invalidate_scan(restore=True)
         ok = await self.check_camera()
         if ok:
             self.state.set_error(None)
@@ -169,7 +171,7 @@ class SyncEngine:
         return ok
 
     def _clear_info(self):
-        self.invalidate_scan()
+        self.invalidate_scan(restore=True)
         self.camera_info = {
             "device": None,
             "battery": None,
@@ -286,7 +288,8 @@ class SyncEngine:
             self.camera_warning = None
         return None
 
-    def invalidate_scan(self):
+    def invalidate_scan(self, *, restore=False):
+        self._restore_allowed = restore
         self._scan_epoch = object()
         self._last_review = None
         self._scan_context = None
@@ -333,34 +336,64 @@ class SyncEngine:
             return count
         return min(count, max(1, int(REVIEW_SECONDS / self._probe_seconds)))
 
-    def _reuse_versions(self, target, paths, context, now):
+    def _restore_local(self, target, paths, checkpoint, records):
+        """Validate the NAS side before a camera sample can be skipped."""
+        versions, observed, recovered = {}, {}, []
+        for path, (version, sample) in checkpoint.items():
+            if self._stop_requested:
+                raise SyncStopped()
+            if not version or not sample:
+                continue
+            # Even if this NAS copy is unavailable, a changed camera sample
+            # under its name is evidence that the other paths need checking.
+            observed[path] = sample
+            key = target.file_id(paths[path], version)
+            if self.state.is_ignored(key):
+                versions[path] = version
+                continue
+            for old, meta in records.get(path, ()):
+                if old is not None and old != key:
+                    continue
+                try:
+                    dest = target.checked_path(Path(meta["dest"]))
+                    stamp = _file_stamp(dest.stat())
+                    if not verified_local_copy(target, meta, version):
+                        continue
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if old is None:
+                    recovered.append((key, meta, version, stamp))
+                versions[path] = version
+                break
+        return versions, observed, recovered
+
+    def _reuse_versions(self, target, paths, context, now, restoring):
         old = self.file_versions
         if not old.keys() <= paths.keys():
             return {}  # Removed paths, card format or replacement.
-        if not self._consistent_growth(self._scan_context, context, len(paths) - len(old)):
+        if not restoring and not self._consistent_growth(self._scan_context, context, len(paths) - len(old)):
             return {}
         reusable = {}
-        # Previous scans append freshly checked paths last. Keep that order so
-        # new captures cannot starve older names at the end of the directory.
+        # Freshly checked paths move to the end, including across restarts.
         for path, version in old.items():
-            href = paths[path]
             if not isinstance(version, tuple):
                 continue
-            key = target.file_id(href, version)
+            key = target.file_id(paths[path], version)
             if self.state.is_synced(key) or self.state.is_ignored(key):
                 reusable[path] = version
-        # Coalesce rapid captures only when the counters also confirm growth.
-        # The deadline belongs to the last actual review, not the last shutter.
-        if (len(paths) > len(old) == len(reusable) and context[1] != self._scan_context[1]
-                and self._last_review is not None
-                and now - self._last_review < min(self.config.poll_interval, 30)):
-            return reusable
-        # Round-robin verification covers a silent swap even when all names,
-        # storage statistics and camera identity are indistinguishable.
-        if reusable:
-            count = (len(reusable) + VERIFY_ROUNDS - 1) // VERIFY_ROUNDS
-            # Keep slow Wi-Fi polls short without ever stopping the rotation.
-            for path in list(reusable)[:self._probe_limit(count)]:
+        if restoring and reusable:
+            # Sample across the card plus the next path due for review. Repeated
+            # reconnects must not starve names between the fixed landmarks.
+            ordered = sorted(reusable)
+            probes = {ordered[0], ordered[len(ordered) // 2], ordered[-1]}
+            for path in reusable:
+                if len(probes) == 5:
+                    break
+                probes.add(path)
+            for path in probes:
+                reusable.pop(path)
+        elif self._last_review is not None and now - self._last_review >= REVIEW_INTERVAL:
+            for path in list(reusable)[:self._probe_limit(REVIEW_BATCH)]:
                 del reusable[path]
         return reusable
 
@@ -422,13 +455,43 @@ class SyncEngine:
         context = self._card_context(target)
         last_listing = time.monotonic()
         paths = self._media_paths(files)
-        cached = self._reuse_versions(target, paths, context, last_listing) if automatic else {}
-        rotation_due = len(cached) < len(self.file_versions)
+        index = None
+        restoring = False
+        self.scan.update(files=len(files), total=len(paths))
+        if automatic and self._restore_allowed and target.source and paths:
+            checkpoint = await run_io(read_checkpoint, target, paths, context, self.state, self._consistent_growth)
+            if checkpoint:
+                self.phase = "matching"
+                index = await run_io(self._backup_index, target, paths, True)
+                versions, samples, recovered = await run_io(
+                    self._restore_local, target, paths, checkpoint, index[0],
+                )
+                async with self.backup_lock:
+                    for key, meta, version, stamp in recovered:
+                        if self._stop_requested:
+                            raise SyncStopped()
+                        if epoch is not self._scan_epoch:
+                            raise CardChanged()
+                        if await run_io(_unchanged, target, meta, stamp):
+                            if self.state.upgrade_version(None, key, meta, version, source=target.source):
+                                self.scan["linked"] += 1
+                if epoch is not self._scan_epoch:
+                    raise CardChanged()
+                self.file_versions = versions
+                self._observed_versions = samples
+                restoring = bool(versions)
+        self._restore_allowed = False
+        cached = self._reuse_versions(target, paths, context, last_listing, restoring) if automatic else {}
+        rotation_due = restoring or not cached or (
+            self._last_review is not None and last_listing - self._last_review >= REVIEW_INTERVAL
+        )
         observed = self._observed_versions
         self._scan_context = None  # Interrupted scans cannot authorize future reuse.
-        self.scan.update(files=len(files), total=len(paths) - len(cached), cached=len(cached))
-        candidates = {p: href for p, href in paths.items() if p not in cached}
-        records, exclusions, opaque = await run_io(self._backup_index, target, candidates, not cached)
+        self.scan.update(total=len(paths) - len(cached), cached=len(cached), restored=restoring)
+        if index is None:
+            candidates = {p: href for p, href in paths.items() if p not in cached}
+            index = await run_io(self._backup_index, target, candidates, not cached)
+        records, exclusions, opaque = index
         sample_mode = next((v[2].partition(":")[0] for v in observed.values() if v), None)
         # Separate queues allow new shots to jump ahead of unfinished history.
         fresh, history = deque(), deque()
@@ -445,7 +508,6 @@ class SyncEngine:
         # Yield each new path immediately. Old paths share a connection per
         # bounded batch; the caller drains each batch before checking the next.
         burst = 0
-        reviewed = False
         while fresh or history:
             if epoch is not self._scan_epoch:
                 raise CardChanged()
@@ -527,7 +589,8 @@ class SyncEngine:
             if self._stop_requested:
                 raise SyncStopped()
             self.scan["current"] = None
-            if cached and any(self._version_changed(observed.get(p), v) for p, v in versions.items()):
+            if cached and any(self._version_changed(observed.get(p), v)
+                              or (restoring and p in observed and not v) for p, v in versions.items()):
                 # An old name changed: check every previously reused entry in this round.
                 # A silent card swap can bring back a version whose collision
                 # copy survived reinstall but was not on the previous card.
@@ -538,11 +601,10 @@ class SyncEngine:
                     del self._observed_versions[path]
                 history.extend(remaining)
                 cached = {}
-                self.scan.update(total=len(paths), cached=0)
+                self.scan.update(total=len(paths), cached=0, restored=False)
             self._observed_versions.update(versions)
             known, uncertain = set(), set()
             if reviewing:
-                reviewed = True
                 self.phase = "matching"
                 known, matches, uncertain = await run_io(
                     self._match_backups, target, versions,
@@ -587,7 +649,7 @@ class SyncEngine:
             yield transfers, deferred
         if epoch is not self._scan_epoch:
             raise CardChanged()
-        if reviewed and (rotation_due or not cached):
+        if rotation_due or not cached:
             self._last_review = last_listing
         self._scan_context = context
 
@@ -854,6 +916,12 @@ class SyncEngine:
             self.progress["current"] = None
             try:
                 await self.state.flush(force=True)
+                # A completed listing can contain failed transfers. The checkpoint
+                # excludes their versions so those paths alone are retried.
+                if (self.phase == "saving" and self._scan_context and target.source
+                        and self.scan["done"] and not removed):
+                    await run_io(save_checkpoint, target, self._scan_context,
+                                 self.file_versions, self._observed_versions, self.state)
             except OSError as error:
                 log.exception("同步记录保存失败")
                 self.state.set_error(f"同步记录保存失败：{error}", f"Could not save sync state ({error}).")

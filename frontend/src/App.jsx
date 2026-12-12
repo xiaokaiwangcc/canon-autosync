@@ -436,6 +436,7 @@ function SyncProgress({ status, onSync, onStop }) {
       {scan.files != null && (
         <div className="muted">{phase === 'scanning' ? t('filesFound', { files: scan.files })
           : t('scanSummary', { files: scan.files, cached: scan.cached })}
+          {scan.restored && scan.cached > 0 && <> · {t('cacheRestored')}</>}
           {scan.linked > 0 && <> · {t('autoLinked', { count: scan.linked })}</>}</div>
       )}
       {(syncing || scan.files != null || progress.total > 0) && (
