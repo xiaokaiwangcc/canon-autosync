@@ -231,12 +231,40 @@ tr:hover td { background: #f6f7f9; }
   padding: 14px; display: flex; align-items: center; justify-content: center;
   min-height: 120px;
 }
-.modal-body img, .modal-body video { max-width: 100%; max-height: 72vh; border-radius: 8px; box-shadow: 0 10px 44px rgba(15, 23, 42, .3); }
-
-.modal-body img { max-height: calc(100dvh - 84px); object-fit: contain; }
-.modal-box:has(.modal-body img) { max-height: 100dvh; }
-.modal-box:has(.modal-body img) .modal-head {
+.modal-body video { max-width: 100%; max-height: 72vh; border-radius: 8px; box-shadow: 0 10px 44px rgba(15, 23, 42, .3); }
+.modal { overflow: hidden; }
+.modal-box.photo-preview { width: 100%; max-height: 100dvh; }
+.photo-preview .modal-head {
   position: static; order: 1; align-self: center; transform: none; background: none;
+}
+.photo-preview .modal-body { min-height: 0; padding: 0; }
+.preview-stage {
+  position: relative; width: 100%; height: calc(100vh - 92px); height: calc(100dvh - 92px);
+  color: #fff;
+}
+.preview-slide {
+  position: absolute; inset: 0; display: grid; place-items: center;
+}
+.preview-slide img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.preview-small.replaced, .preview-full { opacity: 0; }
+.preview-full.ready { opacity: 1; }
+.preview-note {
+  position: absolute; bottom: 12px; padding: 6px 12px; font-size: 13px;
+  background: rgba(15, 23, 42, .8); border-radius: 8px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .modal { animation: preview-fade 180ms ease-out; }
+  .preview-small.replaced { transition: opacity 0ms 180ms; }
+  .preview-full { transition: opacity 180ms ease-out; }
+  .preview-slide.enter { animation: preview-enter 230ms cubic-bezier(.2,.75,.25,1); }
+  .preview-slide.leave { animation: preview-leave 200ms ease-in both; }
+}
+@keyframes preview-fade { from { opacity: 0; } }
+@keyframes preview-enter {
+  from { opacity: 0; transform: translateX(calc(var(--direction) * 16%)); }
+}
+@keyframes preview-leave {
+  to { opacity: 0; transform: translateX(calc(var(--direction) * -16%)); }
 }
 .tabs { display: flex; gap: 8px; }
 .tabs button { padding: 5px 10px; font-size: 12px; }

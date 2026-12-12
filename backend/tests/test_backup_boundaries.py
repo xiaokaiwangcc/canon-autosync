@@ -192,17 +192,143 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         restored = State(self.config)
         self.assertTrue(restored.is_ignored(self.engine.current_id(self.engine.backup_target(), PHOTO)))
 
-    async def test_missing_metadata_checks_complete_content_before_skipping(self):
+    async def test_unreadable_sample_defers_old_path_then_backs_up_changed_card(self):
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        await self.sync_response(httpx.Response(200, content=b"first"))
+        version = self.camera.file_version.return_value
         self.camera.file_version.return_value = None
-        contents = iter((b"first", b"other", b"first"))
-        async def download(href, dest, **kwargs):
-            data = next(contents)
-            dest.write_bytes(data)
-            return len(data)
-        self.camera.download = download
-        for expected in (1, 1, 0):
-            self.assertEqual((await self.engine.sync_once())["downloaded"], expected)
+        with patch.object(self.camera, "download", new_callable=AsyncMock) as download:
+            for _ in range(2):
+                self.assertEqual((await self.engine.sync_once())["failed"], 1)
+                self.assertEqual(self.engine.pending_count, 1)
+                self.assertIn("暂缓下载", self.state.last_error)
+            self.camera.file_version.return_value = version
+            self.assertEqual((await self.engine.sync_once())["failed"], 0)
+            download.assert_not_awaited()
+        self.assertEqual((await self.sync_response(httpx.Response(200, content=b"other")))["downloaded"], 1)
         self.assertEqual(self.state.synced_count(self.target.root), 2)
+
+    async def test_pre_upgrade_dated_id_is_not_downloaded_when_info_disappears(self):
+        version = self.camera.file_version.return_value
+        dest = self.target.root / media_path(PHOTO)
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"photo")
+        key = self.target.file_id(PHOTO, version)
+        self.state.mark_synced(key, 5, dest, href=PHOTO, root=self.target.root)
+        self.camera.download = AsyncMock(side_effect=AssertionError("Unexpected transfer"))
+        self.camera.file_version.return_value = (5, "", version[2])
+        self.assertEqual((await self.engine.sync_once())["failed"], 1)
+        self.camera.file_version.return_value = version
+        self.assertEqual((await self.engine.sync_once())["failed"], 0)
+        self.assertEqual(self.engine.pending_count, 0)
+        self.assertTrue(self.state.is_synced(key))
+        self.camera.file_version.return_value = (5, "", version[2])
+        self.assertEqual((await self.engine.sync_once())["failed"], 0)
+        self.camera.download.assert_not_awaited()
+
+    async def test_upgrade_full_hash_backup_without_camera_download(self):
+        self.camera.file_version.return_value = None
+        async def download(href, dest, **kwargs):
+            dest.write_bytes(b"first")
+            return 5
+        self.camera.download = AsyncMock(side_effect=download)
+        self.assertEqual((await self.engine.sync_once())["downloaded"], 1)
+        self.camera.download.reset_mock()
+        sample = "ranges:" + hashlib.sha256(b"first").hexdigest()
+        for date in ("", "2026-09-06T12:00:00", ""):
+            self.camera.file_version.return_value = (5, date, sample)
+            self.assertEqual((await self.engine.sync_once())["failed"], 0)
+            self.assertEqual(self.engine.pending_count, 0)
+            self.assertEqual(self.state.synced_count(self.target.root), 1)
+        self.camera.download.assert_not_awaited()
+
+    async def test_deleted_backup_stays_ignored_when_date_disappears(self):
+        await self.sync_response(httpx.Response(200, content=b"first"))
+        version = self.camera.file_version.return_value
+        key = self.target.file_id(PHOTO, version)
+        async with self.app_client() as client:
+            self.assertEqual((await client.delete("/api/files", params={"path": key})).status_code, 200)
+        engine = SyncEngine(self.config, State(self.config))
+        engine.camera = lambda: self.camera
+        with patch.object(self.camera, "download", new_callable=AsyncMock) as download:
+            for value in (None, (5, "", version[2]), version):
+                self.camera.file_version.return_value = value
+                result = await engine.sync_once()
+                self.assertEqual(result["failed"], int(value is None))
+            download.assert_not_awaited()
+        self.camera.file_version.return_value = (5, "", "prefix:" + hashlib.sha256(b"other").hexdigest())
+        async def changed(href, dest, **kwargs):
+            dest.write_bytes(b"other")
+            return 5
+        self.camera.download = changed
+        self.assertEqual((await engine.sync_once())["downloaded"], 1)
+
+    async def test_legacy_prefix_upgrades_locally_and_detects_change_beyond_4k(self):
+        payload = bytearray(b"x" * 100000)
+        dest = self.target.root / media_path(PHOTO)
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(payload)
+        date = "2026-09-06T12:00:00"
+        old = (len(payload), date, "prefix:" + local_sample(dest, len(payload), "prefix"))
+        key = self.target.file_id(PHOTO, old)
+        self.state.mark_synced(key, len(payload), dest, href=PHOTO, root=self.target.root)
+        originals = []
+        def serve(request):
+            if request.url.params.get("kind") == "info":
+                return httpx.Response(200, json={"filesize": len(payload), "lastmodifieddate": date})
+            if "range" not in request.headers:
+                originals.append(bytes(payload))
+            return httpx.Response(200, content=bytes(payload))
+        self.camera.file_version = CanonCamera.file_version.__get__(self.camera)
+        transport = httpx.MockTransport(serve)
+        with patch.object(self.camera, "client", side_effect=lambda **kw: httpx.AsyncClient(transport=transport)):
+            self.assertEqual((await self.engine.sync_once())["failed"], 0)
+            self.assertFalse(self.state.is_synced(key))
+            self.assertEqual(originals, [])
+            payload[32000] = 42
+            self.assertEqual((await self.engine.sync_once())["downloaded"], 1)
+            self.assertEqual(len(originals), 1)
+            self.assertEqual(self.state.synced_count(self.target.root), 2)
+            self.assertNotEqual(dest.read_bytes(), bytes(payload))
+
+    async def test_range_only_scan_after_restart_and_card_change(self):
+        payload = bytearray(b"x" * 50000)
+        originals = []
+        info = True
+        def serve(request):
+            if request.url.params.get("kind") == "info":
+                if not info:
+                    return httpx.Response(404)
+                return httpx.Response(200, json={"filesize": len(payload), "lastmodifieddate": "2026-09-06T12:00:00"})
+            if "range" not in request.headers:
+                originals.append(bytes(payload))
+                return httpx.Response(200, content=bytes(payload))
+            start, end = map(int, request.headers["range"][6:].split("-"))
+            self.assertLessEqual(end - start + 1, 4096)
+            return httpx.Response(206, content=bytes(payload[start:end + 1]),
+                                  headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"})
+
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        self.camera.file_version = CanonCamera.file_version.__get__(self.camera)
+        transport = httpx.MockTransport(serve)
+        with patch.object(self.camera, "client", side_effect=lambda **kw: httpx.AsyncClient(transport=transport)):
+            self.assertEqual((await self.engine.sync_once())["downloaded"], 1)
+            moved = self.config.model_copy(update={"camera_ip": "192.0.2.7"})
+            engine = SyncEngine(moved, State(moved))
+            engine.camera = lambda: self.camera
+            info = False
+            for _ in range(2):
+                self.assertEqual((await engine.sync_once())["failed"], 0)
+                self.assertEqual(engine.pending_count, 0)
+            self.assertEqual(len(originals), 1)
+            payload[len(payload) // 2] = 42
+            self.assertEqual((await engine.sync_once())["downloaded"], 1)
+            info = True
+            self.assertEqual((await engine.sync_once())["downloaded"], 0)
+            self.assertEqual(len(originals), 2)
+            records = engine.state.snapshot_synced(self.target.root)
+            self.assertEqual(len(records), 2)
+            self.assertEqual({Path(meta["dest"]).read_bytes() for _, meta in records}, set(originals))
 
     def test_legacy_r7_cr3_requires_matching_embedded_exif_time(self):
         import struct

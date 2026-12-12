@@ -7,11 +7,12 @@ import time
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from collections.abc import Callable
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from .backup import media_path, run_io, sample_offsets
+from .backup import PREFIX_BYTES, SAMPLE_BYTES, media_path, run_io, sample_offsets
 from .camera_tls import pinned_context
 
 CCAPI_ROOT = "/ccapi/"
@@ -31,6 +32,13 @@ STALL_SECONDS = 30
 STALL_MIN_BYTES = 1024 * 1024
 # 低速预警：窗口速率低于该值（B/s）时回调提示 Wi-Fi 信号可能偏弱（不中止，仅提示）
 LOW_SPEED_THRESHOLD = 256 * 1024
+
+
+class HeadVersion(NamedTuple):
+    size: int
+    date: str
+    sample: str
+    legacy_prefix: str
 
 
 class CameraUnreachable(Exception):
@@ -365,20 +373,44 @@ class CanonCamera:
         return sorted(files)
 
     async def _sample(self, href, size, client):
+        """Discover size from the first range if kind=info is missing or incomplete."""
         digest = hashlib.sha256()
-        for offset, length in sample_offsets(size):
+        offsets = sample_offsets(size) if size else [(0, SAMPLE_BYTES)]
+        while offsets:
+            offset, length = offsets.pop(0)
             end = offset + length - 1
             headers = {"Range": f"bytes={offset}-{end}", "Accept-Encoding": "identity"}
             async with client.stream("GET", self.file_url(href), headers=headers) as response:
                 if response.status_code in (400, 405, 416):
                     return None
                 response.raise_for_status()
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                mime = response.headers.get("content-type", "").partition(";")[0].lower()
+                if (response.headers.get("content-encoding", "identity").lower() != "identity"
+                        or mime in ("application/json", "text/html") or mime.endswith("+json")):
                     return None
                 if response.status_code == 206:
-                    if response.headers.get("content-range") != f"bytes {offset}-{end}/{size}":
+                    bounds = re.fullmatch(r"bytes (\d{1,20})-(\d{1,20})/(\d{1,20})", response.headers.get("content-range", ""))
+                    if not bounds:
                         return None
-                elif response.status_code != 200 or offset or response.headers.get("content-length") != str(size):
+                    start, last, total = map(int, bounds.groups())
+                    if not total or (size and size != total) or start != offset or last != min(end, total - 1):
+                        return None
+                    if not size:
+                        size = total
+                        # Small files normally use a single contiguous sample.
+                        if SAMPLE_BYTES < size <= 3 * SAMPLE_BYTES:
+                            offsets.append((SAMPLE_BYTES, size - SAMPLE_BYTES))
+                        else:
+                            offsets.extend(sample_offsets(size)[1:])
+                    length = last - start + 1
+                elif response.status_code == 200 and not offset:
+                    total = response.headers.get("content-length", "")
+                    if not re.fullmatch(r"[0-9]{1,20}", total) or not int(total) or (size and size != int(total)):
+                        return None
+                    size = int(total)
+                    # Keep sampling depth stable when kind=info disappears or returns.
+                    length = min(size, PREFIX_BYTES)
+                else:
                     return None
                 data = bytearray()
                 async for chunk in response.aiter_bytes(length):
@@ -389,37 +421,45 @@ class CanonCamera:
                     return None
                 digest.update(data)
                 if response.status_code == 200:
-                    return "prefix:" + digest.hexdigest()
-        return "ranges:" + digest.hexdigest()
+                    legacy = hashlib.sha256(data[:sample_offsets(size)[0][1]]).hexdigest()
+                    return size, "head:" + digest.hexdigest(), "prefix:" + legacy
+        return size, "ranges:" + digest.hexdigest(), None
 
-    async def file_version(self, href: str, client) -> tuple[int, str, str] | None:
-        media_path(href)
-        # Some cameras ignore the query and return the original. Never buffer that body.
+    async def _file_info(self, href, client):
         async with client.stream("GET", self.file_url(href) + "?kind=info") as response:
-            if response.status_code in (400, 404, 405, 501):
-                return None
-            response.raise_for_status()
-            if "json" not in response.headers.get("content-type", "").lower():
-                return None
+            if response.status_code != 200 or "json" not in response.headers.get("content-type", "").lower():
+                return {}
             data = bytearray()
             async for chunk in response.aiter_bytes(8192):
                 data.extend(chunk)
                 if len(data) > 65536:
-                    return None
+                    return {}
+        info = json.loads(data)
+        return info if isinstance(info, dict) else {}
+
+    async def file_version(self, href: str, client) -> tuple[int, str, str] | HeadVersion | None:
+        media_path(href)
         try:
-            info = json.loads(data)
-            size = int(str(info["filesize"]))
-            value = info["lastmodifieddate"]
+            info = await self._file_info(href, client)
+        except (httpx.HTTPError, ValueError):
+            info = {}
+        size = str(info.get("filesize", ""))
+        size = int(size) if size.isdecimal() and len(size) <= 20 else None
+        value = info.get("lastmodifieddate")
+        try:
             try:
                 timestamp = datetime.fromisoformat(value)
             except ValueError:
                 timestamp = parsedate_to_datetime(value)
-            if size > 0:
-                sample = await self._sample(href, size, client)
-                if sample:
-                    return size, timestamp.isoformat(), sample
-        except (KeyError, TypeError, ValueError, OverflowError):
-            pass
+            date = timestamp.isoformat()
+        except (TypeError, ValueError, OverflowError):
+            date = ""
+        sample = await self._sample(href, size, client)
+        if sample:
+            size, digest, legacy = sample
+            if date and legacy:
+                return HeadVersion(size, date, digest, legacy)
+            return size, date, digest
         return None
 
     def file_url(self, href: str) -> str:

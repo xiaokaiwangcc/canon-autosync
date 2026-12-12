@@ -34,6 +34,7 @@ class State:
             self._data = {"version": 2, "synced": {}, "last_sync": None, "last_error": None, "ignored": {}}
         if "version" not in self._data:
             self._migrate_legacy(BackupTarget.from_config(config))
+        self._data.setdefault("ignored_versions", {})
         self._synced_counts = Counter(meta["root"] for meta in self._data["synced"].values())
 
     def _migrate_legacy(self, target: BackupTarget) -> None:
@@ -137,9 +138,21 @@ class State:
                 records[new] = records.pop(old)
             for old, new in ignored:
                 ignores[new] = ignores.pop(old)
+                versions = self._data["ignored_versions"]
+                if old in versions:
+                    versions[new] = versions.pop(old)
             if matches or ignored:
                 self._schedule_flush()
             return True
+
+    def upgrade_version(self, old, new, meta, version):
+        """Move a verified record only if it was not deleted while reading the NAS."""
+        with self._lock:
+            records = self._data["synced"]
+            if records.get(old) is not meta or (old != new and new in records) or new in self._data["ignored"]:
+                return
+            records[new] = {**records.pop(old), "file_version": version}
+            self._schedule_flush()
 
     def is_synced(self, path: str) -> bool:
         return path in self._data["synced"]
@@ -149,6 +162,9 @@ class State:
         with self._lock:
             if path not in self._data["ignored"]:
                 self._data["ignored"][path] = str(root)
+                meta = self._data["synced"].get(path)
+                if meta and meta.get("file_version"):
+                    self._data["ignored_versions"][path] = (meta["href"], meta["file_version"])
                 self._schedule_flush()
 
     def unignore(self, path: str) -> bool:
@@ -156,6 +172,7 @@ class State:
         with self._lock:
             if path in self._data["ignored"]:
                 del self._data["ignored"][path]
+                self._data["ignored_versions"].pop(path, None)
                 self._schedule_flush()
                 return True
             return False
@@ -172,12 +189,13 @@ class State:
                 self._schedule_flush()
             return meta
 
-    def mark_synced(self, file_id: str, size: int, dest: Path, *, href: str, root: Path):
+    def mark_synced(self, file_id: str, size: int, dest: Path, *, href: str, root: Path, version=None):
         with self._lock:
             if file_id not in self._data["synced"]:
                 self._synced_counts[str(root)] += 1
             self._data["synced"][file_id] = {
                 "size": size,
+                "file_version": version,
                 "dest": str(dest),
                 "href": href,
                 "root": str(root),
@@ -215,6 +233,11 @@ class State:
             return any(
                 key not in excluding and meta["dest"] == dest for key, meta in self._data["synced"].items()
             )
+
+    def ignored_versions(self, root: Path) -> list:
+        with self._lock:
+            return [(key, href, version) for key, (href, version) in self._data["ignored_versions"].items()
+                    if self._data["ignored"].get(key) == str(root)]
 
     def snapshot_ignored(self, root: Path) -> list:
         """返回忽略名单快照，供线程池中的路由安全遍历。"""

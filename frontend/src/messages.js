@@ -114,6 +114,7 @@ export const messages = {
   settingsSaveFailed: ["保存设置失败，请检查输入后重试。", "Could not save settings. Check your input and try again."],
   saved: ["已保存", "Saved"],
   missingFile: ["文件已从备份目录删除", "File removed from the backup folder"],
+  previewLowRes: ["高清图加载失败，正在显示缩略图", "Full image unavailable. Showing thumbnail."],
   fileUnavailable: ["文件不存在或已删除", "File is missing or has been deleted"],
   unknownFormat: ["未知", "unknown"],
   thumbnailFailed: ["加载失败，点击重试", "Could not load. Click to retry."],

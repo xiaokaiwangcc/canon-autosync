@@ -70,6 +70,7 @@ class BackupTarget:
 
 
 SAMPLE_BYTES = 4096
+PREFIX_BYTES = 64 * 1024
 
 
 def sample_offsets(size):
@@ -82,6 +83,8 @@ def local_sample(path, size, mode):
     offsets = sample_offsets(size)
     if mode == "prefix":
         offsets = offsets[:1]
+    elif mode == "head":
+        offsets = [(0, min(size, PREFIX_BYTES))]
     digest = hashlib.sha256()
     with path.open("rb") as source:
         for offset, length in offsets:

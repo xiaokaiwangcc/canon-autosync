@@ -770,54 +770,165 @@ const IMAGE_EXTS = ['jpg', 'jpeg', 'heif', 'hif', 'png', 'webp', 'gif', 'bmp']
 const VIDEO_EXTS = ['mp4', 'mov']
 const RAW_EXTS = ['cr3', 'cr2', 'raw', 'nef', 'arw', 'dng']
 
-function PreviewModal({ items, index, onNavigate, onClose }) {
+function isPreviewPhoto(item) {
+  const ext = item.name.split('.').pop().toLowerCase()
+  return !item.missing && (IMAGE_EXTS.includes(ext) || RAW_EXTS.includes(ext))
+}
+
+function PreviewPhoto({ item, active }) {
   const { t } = useLanguage()
-  const { src, name, missing = false, kind = 'preview' } = items[index]
-  const ext = (name.split('.').pop() || '').toLowerCase()
-  // RAW 走后端提取的内嵌 JPEG（待备份为相机缩略图），同样用 img 展示
-  const isImage = IMAGE_EXTS.includes(ext) || RAW_EXTS.includes(ext)
+  const [thumb, setThumb] = useState('loading')
+  const [full, setFull] = useState('loading')
+  const hasFull = item.kind === 'preview'
+  const [small] = useState(() => item.origin?.currentSrc || item.thumb)
+  const [requestFull, setRequestFull] = useState(false)
+  useEffect(() => {
+    if (!active || !hasFull || requestFull) return
+    // Let the thumbnail paint first and avoid fetching originals skipped during fast navigation.
+    // A stalled thumbnail request must not block a healthy full-size response.
+    const timer = window.setTimeout(() => setRequestFull(true), thumb === 'loading' ? 600 : 80)
+    return () => window.clearTimeout(timer)
+  }, [active, hasFull, thumb, requestFull])
+  const failed = thumb === 'failed' && (!hasFull || full === 'failed')
+
+  return (
+    <>
+      {thumb !== 'failed' && (
+        <img className={`preview-small${full === 'ready' ? ' replaced' : ''}`} src={small} alt={item.name}
+          onLoad={() => setThumb('ready')} onError={() => setThumb('failed')} />
+      )}
+      {requestFull && (
+        <img className={`preview-full${full === 'ready' ? ' ready' : ''}`} src={item.src}
+          alt={thumb === 'failed' ? item.name : ''} decoding="async"
+          onLoad={() => setFull('ready')} onError={() => setFull('failed')} />
+      )}
+      {failed ? <span>{t('fileUnavailable')}</span> : (
+        <>
+          {thumb !== 'ready' && full !== 'ready' && <span>{t('loading')}</span>}
+          {full === 'failed' && <span className="preview-note">{t('previewLowRes')}</span>}
+        </>
+      )}
+    </>
+  )
+}
+
+// Use the image's rendered size inside object-fit:contain, including portrait letterboxing.
+function previewTransform(origin, stage) {
+  if (!origin?.isConnected || !origin.naturalWidth || !stage) return 'scale(.94)'
+  const from = origin.getBoundingClientRect()
+  const to = stage.getBoundingClientRect()
+  if (!from.width || !from.height || from.bottom <= 0 || from.top >= window.innerHeight) return 'scale(.94)'
+  const fit = rect => Math.min(rect.width / origin.naturalWidth, rect.height / origin.naturalHeight)
+  const x = from.left + from.width / 2 - to.left - to.width / 2
+  const y = from.top + from.height / 2 - to.top - to.height / 2
+  return `translate(${x}px, ${y}px) scale(${fit(from) / fit(to)})`
+}
+
+function PreviewModal({ items, index: initialIndex, onClose }) {
+  const { t } = useLanguage()
+  const [{ index, previous, direction }, setSlide] = useState({ index: initialIndex })
+  const [closing, setClosing] = useState(false)
+  const modal = useRef(null)
+  const stage = useRef(null)
+  const current = items[index]
+  const { src, name, missing } = current
+  const ext = name.split('.').pop().toLowerCase()
   const isVideo = VIDEO_EXTS.includes(ext)
-  const [failedSrc, setFailedSrc] = useState(null)
-  const failed = failedSrc === src
+  const photo = isPreviewPhoto(current)
   const hasPrev = index > 0
   const hasNext = index < items.length - 1
+  const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  useLayoutEffect(() => {
+    const overflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const frame = stage.current
+    const opening = !reduced() && frame?.animate?.([
+      { transform: previewTransform(items[initialIndex].origin, frame) },
+      { transform: 'none' },
+    ], { duration: 240, easing: 'cubic-bezier(.2,.8,.2,1)' })
+    return () => {
+      document.body.style.overflow = overflow
+      if (opening) opening.cancel()
+    }
+  }, [items, initialIndex])
+
+  const close = () => {
+    if (closing) return
+    if (reduced() || !modal.current.animate) return onClose()
+    setClosing(true)
+    const frame = stage.current
+    if (frame) {
+      const start = getComputedStyle(frame).transform
+      frame.getAnimations().forEach(animation => animation.cancel())
+      frame.animate([{ transform: start }, { transform: previewTransform(current.origin, frame) }],
+        { duration: 200, easing: 'cubic-bezier(.4,0,.7,1)', fill: 'forwards' })
+    }
+    const fade = modal.current.animate([{ opacity: getComputedStyle(modal.current).opacity }, { opacity: 0 }],
+      { duration: 200, easing: 'ease-in', fill: 'forwards' })
+    fade.onfinish = onClose
+  }
+
+  const closeOnMargin = e => {
+    const slide = e.currentTarget.querySelector('.preview-slide[aria-hidden="false"]')
+    const img = slide?.querySelector('.ready') || slide?.querySelector('.preview-small')
+    if (!img?.naturalWidth) return
+    const rect = img.getBoundingClientRect()
+    const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight)
+    const dx = Math.abs(e.clientX - rect.left - rect.width / 2)
+    const dy = Math.abs(e.clientY - rect.top - rect.height / 2)
+    if (dx > img.naturalWidth * scale / 2 || dy > img.naturalHeight * scale / 2) close()
+  }
+
+  const navigate = dir => {
+    if (closing) return
+    const animate = !reduced()
+    setSlide(({ index, previous, direction }) => {
+      const next = index + dir
+      if (!items[next]) return { index, previous, direction }
+      const slide = animate && isPreviewPhoto(items[index]) && isPreviewPhoto(items[next])
+      return { index: next, previous: slide ? index : null, direction: slide ? dir : 0 }
+    })
+  }
 
   useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === 'Escape') return onClose()
-      if (e.key === 'ArrowLeft' && hasPrev) return onNavigate(-1)
-      if (e.key === 'ArrowRight' && hasNext) return onNavigate(1)
+    const onKey = e => {
+      if (e.key === 'Escape') close()
+      if (e.key === 'ArrowLeft') navigate(-1)
+      if (e.key === 'ArrowRight') navigate(1)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, onNavigate, hasPrev, hasNext])
-
-  const nav = (dir) => (e) => {
-    e.stopPropagation()
-    onNavigate(dir)
-  }
+  })
 
   return (
-    <div className="modal" onClick={onClose}>
-      <div className="modal-box" onClick={(e) => e.stopPropagation()}>
-        {/* 视频时标题栏上移，避开播放器控制条 */}
+    <div className="modal" ref={modal} onClick={close} role="dialog" aria-modal="true" aria-label={name}>
+      <div className={`modal-box${photo ? ' photo-preview' : ''}`} onClick={e => e.stopPropagation()}>
         <div className={`modal-head${isVideo ? ' video' : ''}`}>
-          <span className="modal-title">{name.split('/').pop()} · {index + 1}/{items.length}</span>
-          <button className="modal-close" onClick={onClose} aria-label={t('closePreview')}>×</button>
+          <span className="modal-title">{name} · {index + 1}/{items.length}</span>
+          <button className="modal-close" onClick={close} aria-label={t('closePreview')}>×</button>
         </div>
         <div className="modal-body">
-          {isImage && !failed && !missing && (
-            <img key={src} src={src} alt={name} onError={() => setFailedSrc(src)} />
+          {photo && (
+            <div ref={stage} className="preview-stage" onClick={closeOnMargin} style={{ '--direction': direction }}>
+              {[previous, index].filter(i => i != null).map(i => (
+                <div key={i} aria-hidden={i !== index}
+                  className={`preview-slide ${previous == null ? '' : i === index ? 'enter' : 'leave'}`}
+                  onAnimationEnd={e => {
+                    if (e.target === e.currentTarget && i === index) setSlide({ index })
+                  }}>
+                  <PreviewPhoto item={items[i]} active={i === index && !closing} />
+                </div>
+              ))}
+            </div>
           )}
           {isVideo && !missing && <video key={src} src={src} controls autoPlay />}
           {missing && <div className="muted">{t('missingFile')}</div>}
-          {(failed || (!isImage && !isVideo)) && !missing && (
-            <div className="muted">
-              {kind === 'preview' ? t('fileUnavailable') : t('unsupportedPreview', { extension: ext || t('unknownFormat') })}
-            </div>
+          {!photo && !isVideo && !missing && (
+            <div className="muted">{t('unsupportedPreview', { extension: ext || t('unknownFormat') })}</div>
           )}
-          {hasPrev && <button className="modal-nav prev" onClick={nav(-1)} aria-label={t('previousFile')}>‹</button>}
-          {hasNext && <button className="modal-nav next" onClick={nav(1)} aria-label={t('nextFile')}>›</button>}
+          {hasPrev && <button className="modal-nav prev" onClick={() => navigate(-1)} aria-label={t('previousFile')}>‹</button>}
+          {hasNext && <button className="modal-nav next" onClick={() => navigate(1)} aria-label={t('nextFile')}>›</button>}
         </div>
       </div>
     </div>
@@ -1099,12 +1210,15 @@ function FileList() {
   const openPreview = (idx) => {
     // Use all fetched files so the preview can also navigate beyond rendered thumbnails.
     const isP = tab === 'pending'
+    const origins = new Map(Array.from(container.current.querySelectorAll('img.thumb'),
+      img => [img.getAttribute('src'), img]))
     const list = currentList.map((x) => {
       const src = isP
         ? `/api/thumb?path=${encodeURIComponent(x.path)}`
         : `/api/preview?id=${encodeURIComponent(x.id)}`
+      const thumb = isP ? src : src + '&size=' + (view === 'grid' ? 480 : 160) + '&v=2'
       return {
-        src,
+        src, thumb, origin: origins.get(thumb),
         name: x.path.split('/').pop(),
         // 已同步但文件被从备份目录删除：模态框内直接提示，不再发预览请求
         missing: !isP && x.exists === false,
@@ -1447,7 +1561,6 @@ function FileList() {
         <PreviewModal
           items={preview.list}
           index={preview.index}
-          onNavigate={(dir) => setPreview((p) => ({ ...p, index: Math.min(Math.max(p.index + dir, 0), p.list.length - 1) }))}
           onClose={() => setPreview(null)}
         />
       )}
