@@ -18,7 +18,7 @@ from .backup import (
 from .ccapi import CanonCamera, CameraUnreachable, CapabilityUnsupported, EventPollUnsupported, HeadVersion, SyncStopped
 from .config import APP_VERSION, Config
 from .state import State
-from .scan_cache import read_checkpoint, save_checkpoint
+from .scan_cache import invalidate_checkpoint, read_checkpoint, save_checkpoint
 
 log = logging.getLogger("sync")
 
@@ -288,8 +288,12 @@ class SyncEngine:
             self.camera_warning = None
         return None
 
-    def invalidate_scan(self, *, restore=False):
+    def invalidate_scan(self, *, restore=False, reason=None):
         self._restore_allowed = restore
+        self._scan_reason = reason
+        self._announced = set()
+        self._storage_event = False
+        self._review_pending = set()
         self._scan_epoch = object()
         self._last_review = None
         self._scan_context = None
@@ -342,11 +346,13 @@ class SyncEngine:
         for path, (version, sample) in checkpoint.items():
             if self._stop_requested:
                 raise SyncStopped()
-            if not version or not sample:
+            if not sample:
                 continue
             # Even if this NAS copy is unavailable, a changed camera sample
             # under its name is evidence that the other paths need checking.
             observed[path] = sample
+            if not version:
+                continue  # Failed probes must be retried, never skipped.
             key = target.file_id(paths[path], version)
             if self.state.is_ignored(key):
                 versions[path] = version
@@ -370,8 +376,11 @@ class SyncEngine:
     def _reuse_versions(self, target, paths, context, now, restoring):
         old = self.file_versions
         if not old.keys() <= paths.keys():
+            self._scan_reason = "directoryChanged"
             return {}  # Removed paths, card format or replacement.
         if not restoring and not self._consistent_growth(self._scan_context, context, len(paths) - len(old)):
+            if self._scan_context is not None:
+                self._scan_reason = "cardCountersChanged"
             return {}
         reusable = {}
         # Freshly checked paths move to the end, including across restarts.
@@ -396,6 +405,50 @@ class SyncEngine:
             for path in list(reusable)[:self._probe_limit(REVIEW_BATCH)]:
                 del reusable[path]
         return reusable
+
+    def _has_card_serial(self):
+        cards = (self.camera_info["storage"] or {}).get("storagelist") or []
+        if len(cards) != 1:
+            return False
+        serial = cards[0].get("serialnumber")
+        return isinstance(serial, str) and bool(serial.strip().strip("0"))
+
+    def _plan_event_checks(self, paths, context, cached, rotation_due):
+        """Remove due paths from this poll's skip set, keeping old samples for comparison."""
+        announced, self._announced = self._announced, set()
+        storage_event, self._storage_event = self._storage_event, False
+        # Announcements may be repeated or arrive separately from the storage
+        # notification. Verify the named files even when the listing is unchanged.
+        for path in announced:
+            cached.pop(path, None)
+        if storage_event and cached:
+            additions = paths.keys() - self.file_versions.keys()
+            before = self._scan_context[1] if self._scan_context else ()
+            after = context[1]
+            if additions and (len(before) != 1 or len(after) != 1
+                              or before[0][1] == after[0][1]
+                              or before[0][0] is None or after[0][0] is None):
+                # New paths with contradictory counters are a strong swap signal.
+                cached.clear()
+                self.scan["reason"] = "cardEvent"
+            elif additions and not self._has_card_serial():
+                # Count and free space alone cannot identify a card.
+                self._review_pending.update(cached)
+            elif not additions and not self._review_pending:
+                # A repeated notification must not refill a review in progress.
+                self._review_pending.update(cached)
+        self._review_pending.intersection_update(cached)
+        if self._review_pending and not rotation_due:
+            due = [p for p in cached if p in self._review_pending]
+            if storage_event and len(due) >= 3:
+                ordered = sorted(due)
+                # Always include the oldest unchecked name to prevent starvation.
+                landmarks = (due[0], ordered[-1], ordered[len(ordered) // 2], ordered[0])
+                due = list(dict.fromkeys(landmarks))
+            for path in due[:self._probe_limit(REVIEW_BATCH)]:
+                del cached[path]
+        self._review_pending.intersection_update(cached)
+        self.scan["review_pending"] = len(self._review_pending)
 
     @staticmethod
     def _version_changed(old, new):
@@ -459,7 +512,9 @@ class SyncEngine:
         restoring = False
         self.scan.update(files=len(files), total=len(paths))
         if automatic and self._restore_allowed and target.source and paths:
-            checkpoint = await run_io(read_checkpoint, target, paths, context, self.state, self._consistent_growth)
+            checkpoint, self._review_pending = await run_io(
+                read_checkpoint, target, paths, context, self.state, self._consistent_growth,
+            )
             if checkpoint:
                 self.phase = "matching"
                 index = await run_io(self._backup_index, target, paths, True)
@@ -482,9 +537,17 @@ class SyncEngine:
                 restoring = bool(versions)
         self._restore_allowed = False
         cached = self._reuse_versions(target, paths, context, last_listing, restoring) if automatic else {}
+        if automatic and paths and not cached and not restoring:
+            self.scan["reason"] = self._scan_reason or "noReusableCache"
+            log.info("整卡核对 %d 项，原因 %s", len(paths), self.scan["reason"])
+        self._scan_reason = None
         rotation_due = restoring or not cached or (
             self._last_review is not None and last_listing - self._last_review >= REVIEW_INTERVAL
         )
+        self._plan_event_checks(paths, context, cached, rotation_due)
+        checkpoint_invalid = self.scan.get("reason") in {"cardEvent", "directoryChanged", "cardCountersChanged"}
+        if target.source and checkpoint_invalid:
+            await run_io(invalidate_checkpoint, target)
         observed = self._observed_versions
         self._scan_context = None  # Interrupted scans cannot authorize future reuse.
         self.scan.update(total=len(paths) - len(cached), cached=len(cached), restored=restoring)
@@ -530,6 +593,8 @@ class SyncEngine:
                         or (not removed and not self._consistent_growth(context, updated, len(additions)))):
                     # Discard the old queue and let the automatic loop obtain a
                     # fresh full listing instead of transferring stale paths.
+                    if target.source and not checkpoint_invalid:
+                        await run_io(invalidate_checkpoint, target)
                     raise CardChanged()
                 context = updated
                 # Only add paths seen for the first time this round. Never
@@ -557,7 +622,8 @@ class SyncEngine:
             # Only a genuinely unseen path can skip the pre-download samples.
             # Use the camera's observed scheme so later checks produce the same ID.
             local_probe = None
-            if (automatic and not reviewing and not opaque and not self.config.delete_after_sync
+            if (automatic and not reviewing and batch[0] not in observed
+                    and not opaque and not self.config.delete_after_sync
                     and sample_mode in ("ranges", "head")):
                 href = paths[batch[0]]
                 self.scan["current"] = href
@@ -589,8 +655,14 @@ class SyncEngine:
             if self._stop_requested:
                 raise SyncStopped()
             self.scan["current"] = None
-            if cached and any(self._version_changed(observed.get(p), v)
-                              or (restoring and p in observed and not v) for p, v in versions.items()):
+            changed = any(self._version_changed(observed.get(p), v) for p, v in versions.items())
+            # A manual scan has no skipped paths, but the previous checkpoint
+            # could still hide a replacement if the download is interrupted.
+            if changed and not checkpoint_invalid:
+                checkpoint_invalid = True
+                if target.source:
+                    await run_io(invalidate_checkpoint, target)
+            if changed and cached:
                 # An old name changed: check every previously reused entry in this round.
                 # A silent card swap can bring back a version whose collision
                 # copy survived reinstall but was not on the previous card.
@@ -601,8 +673,13 @@ class SyncEngine:
                     del self._observed_versions[path]
                 history.extend(remaining)
                 cached = {}
-                self.scan.update(total=len(paths), cached=0, restored=False)
-            self._observed_versions.update(versions)
+                self._review_pending.clear()
+                self.scan.update(total=len(paths), cached=0, restored=False, reason="sampleMismatch", review_pending=0)
+                log.info("旧文件样本变化，扩大至整卡核对 %d 项", len(paths))
+            # A timeout is not evidence of a swap. Keep the last good sample
+            # for comparison on retry, but leave file_versions unresolved.
+            for path, value in versions.items():
+                self._observed_versions[path] = value or observed.get(path)
             known, uncertain = set(), set()
             if reviewing:
                 self.phase = "matching"
@@ -644,6 +721,11 @@ class SyncEngine:
                     else:
                         reason = "verification_mismatch"
                     transfers.append((href, key, local_probe, reason))
+            # A manual scan immediately after startup has no in-memory samples.
+            # A new transfer for an existing name still invalidates the old listing.
+            if reviewing and transfers and target.source and not checkpoint_invalid:
+                await run_io(invalidate_checkpoint, target)
+                checkpoint_invalid = True
             if epoch is not self._scan_epoch:
                 raise CardChanged()
             yield transfers, deferred
@@ -921,7 +1003,7 @@ class SyncEngine:
                 if (self.phase == "saving" and self._scan_context and target.source
                         and self.scan["done"] and not removed):
                     await run_io(save_checkpoint, target, self._scan_context,
-                                 self.file_versions, self._observed_versions, self.state)
+                                 self.file_versions, self._observed_versions, self.state, self._review_pending)
             except OSError as error:
                 log.exception("同步记录保存失败")
                 self.state.set_error(f"同步记录保存失败：{error}", f"Could not save sync state ({error}).")
@@ -999,20 +1081,29 @@ class SyncEngine:
         )
 
     def _handle_card_event(self, events):
+        additions = set()
+        storage_changed = False
         for name, value in events.items():
             key = name.lower()
+            if key == "storagechanged" and value is True:
+                storage_changed = True
+                continue
             if any(word in key for word in ("storage", "card", "deleted", "changedcontents", "modifiedcontents")):
-                self.invalidate_scan()
+                self.invalidate_scan(reason="cardEvent")
                 return
             if key == "addedcontents":
-                # A newly announced path that already exists may be a reused number.
                 try:
-                    if not isinstance(value, list) or any(
-                        not isinstance(href, str) or media_path(href) in self.file_versions for href in value
-                    ):
-                        self.invalidate_scan()
+                    if not isinstance(value, list) or not all(isinstance(href, str) for href in value):
+                        raise ValueError("Invalid addedcontents")
+                    additions.update(media_path(href) for href in value)
                 except ValueError:
-                    self.invalidate_scan()
+                    self.invalidate_scan(reason="cardEvent")
+                    return
+        if self.syncing and (storage_changed or additions):
+            self.invalidate_scan(reason="cardEvent")
+            return
+        self._announced.update(additions)
+        self._storage_event |= storage_changed
 
     async def _event_wait(self) -> bool:
         """事件驱动等待：收到相机事件返回 True；超过兜底间隔无事件返回 False（触发扫描）。"""
