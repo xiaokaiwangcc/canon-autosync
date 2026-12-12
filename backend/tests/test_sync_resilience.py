@@ -137,7 +137,7 @@ class CCAPIContentsTests(unittest.IsolatedAsyncioTestCase):
         seen = []
         files = await camera.list_all_files(on_directory=lambda path, count: seen.append((path, count)))
         self.assertEqual(seen, [(root, 0), (root + "/sd", 1)])
-        self.assertEqual(len(files), 2)
+        self.assertEqual(files, [root + "/sd/b.jpg", root + "/a.jpg"])
 
     async def test_falls_back_across_contents_versions(self):
         camera = _RoutingCamera({
@@ -221,7 +221,7 @@ class SyncResilienceTests(unittest.IsolatedAsyncioTestCase):
             engine.camera = lambda: camera
 
             result = await engine.sync_once()
-            self.assertEqual(camera.downloaded, paths)
+            self.assertEqual(camera.downloaded, paths[::-1])
             self.assertEqual(result["downloaded"], 2)
             self.assertEqual(result["failed"], 1)
             self.assertEqual({meta["href"] for _, meta in state.snapshot_synced(backup_dir)}, {paths[0], paths[2]})

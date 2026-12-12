@@ -35,11 +35,11 @@ const TEMP_META = {
 }
 
 const phaseLabels = {
-  scanning: 'readingCard', checking: 'checkingFiles', matching: 'matchingRecords',
+  scanning: 'readingCard', checking: 'checkingFiles', reviewing: 'reviewingFiles', matching: 'matchingRecords',
   transferring: 'transferringFiles', saving: 'savingRecords', complete: 'syncComplete',
   stopped: 'syncStopped', incomplete: 'syncIncomplete',
 }
-const scanningCard = phase => ['scanning', 'checking', 'matching'].includes(phase)
+const scanningCard = phase => ['scanning', 'checking', 'reviewing', 'matching'].includes(phase)
 
 function StatusBadge({ status }) {
   const { t } = useLanguage()
@@ -441,7 +441,7 @@ function SyncProgress({ status, onSync, onStop }) {
         <>
           <ProgressLine label={t('checkFiles')} done={scan.done} total={scan.total}
             hint={phase === 'scanning' ? t('readingCard') : '—'} />
-          <ProgressLine label={t('transferFiles')} done={progress.done} total={progress.total}
+          <ProgressLine label={t(syncing && scan.done < scan.total ? 'discoveredTransfers' : 'transferFiles')} done={progress.done} total={progress.total}
             hint={waiting ? t('waitingForScan') : phase === 'complete' ? t('noTransfers') : '—'} />
         </>
       )}
