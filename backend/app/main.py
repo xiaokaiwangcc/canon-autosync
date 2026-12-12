@@ -245,6 +245,7 @@ def list_synced(
     limit: int = Query(100, ge=1, le=200),
     q: str = "",
     cursor: str | None = None,
+    transfers_only: bool = False,
 ):
     boundary = None
     if cursor is not None:
@@ -260,14 +261,22 @@ def list_synced(
     # 快照在锁内复制：同步主循环会并发写 state.synced，直接遍历可能抛
     # RuntimeError（dictionary changed size during iteration）导致接口 500
     target = BackupTarget.from_config(config)
-    items = state.snapshot_synced(target.root)
-    destinations = {}
-    for key, meta in items:
-        destinations.setdefault(meta.get("dest"), []).append(key)
-    unfiltered_total = len(items)
+    # Keep all source IDs for sync and safe deletion. Group by the actual
+    # destination before pagination so aliases cannot leak onto another page.
+    destinations, visible = {}, {}
     query = q.strip().lower()
-    if query:
-        items = [(key, meta) for key, meta in items if query in meta["href"].rsplit("/", 1)[-1].lower()]
+    for key, meta in state.snapshot_synced(target.root):
+        dest = meta["dest"]
+        destinations.setdefault(dest, []).append(key)
+        if transfers_only and meta.get("linked_only"):
+            continue
+        if query and query not in meta["href"].rsplit("/", 1)[-1].lower():
+            continue
+        rank = (meta["synced_at"], key)
+        if dest not in visible or rank > visible[dest][0]:
+            visible[dest] = (rank, key, meta)
+    unfiltered_total = len(destinations)
+    items = [(key, meta) for _, key, meta in visible.values()]
     total = len(items)
     if boundary is not None:
         # Use the sort key rather than looking up the boundary record, which may have been removed.
@@ -331,7 +340,7 @@ async def _delete_synced(path: str, linked: list[str] | None, record_only: bool,
     if dest and dest == engine.active_backup:
         raise HTTPException(409, "backup_busy")
     ids = [file_id]
-    if linked and dest and not record_only:
+    if linked and dest:
         ids = sorted(key for key, item in state.snapshot_synced(target.root) if item.get("dest") == dest)
         if sorted(linked) != ids:
             raise HTTPException(409, "backup_changed")

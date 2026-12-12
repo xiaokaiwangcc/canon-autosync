@@ -36,10 +36,11 @@ export const api = {
   sync: () => req('/api/sync', { method: 'POST' }),
   stopSync: () => req('/api/sync/stop', { method: 'POST' }),
   reconnect: () => req('/api/reconnect', { method: 'POST' }),
-  files: (offset = 0, limit = 100, { q, cursor, signal } = {}) => {
+  files: (offset = 0, limit = 100, { q, cursor, signal, transfersOnly } = {}) => {
     const params = new URLSearchParams({ offset, limit })
     if (q) params.set('q', q)
     if (cursor) params.set('cursor', cursor)
+    if (transfersOnly) params.set('transfers_only', 'true')
     return req(`/api/files?${params}`, { signal })
   },
   deleteFile: (path, linkedIds = [], recordOnly = false, stamp) => {

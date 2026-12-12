@@ -1,26 +1,62 @@
 #!/bin/bash
-set -u
+set -eu
+export PATH="/var/apps/python312/target/bin:$PATH"
 
-CFG="$TRIM_PKGVAR/config.json"
-BACKUP_DIR="${wizard_backup_dir:-}"
-if [ -z "$BACKUP_DIR" ] && [ -n "${TRIM_DATA_SHARE_PATHS:-}" ]; then
-  BACKUP_DIR="${TRIM_DATA_SHARE_PATHS%%:*}"
+# Installation and startup supply defaults only. fnOS can replay earlier wizard
+# values, so only the explicit configuration callback may edit an existing file.
+if [[ ${1:-install} != update && -f "$TRIM_PKGVAR/config.json" ]]; then
+  exit 0
 fi
-if [ -z "$BACKUP_DIR" ]; then
-  BACKUP_DIR="$TRIM_PKGHOME/photos"
-fi
-CAMERA_IP="${wizard_camera_ip:-192.168.5.53}"
 
-mkdir -p "$TRIM_PKGVAR"
-mkdir -p "$BACKUP_DIR" 2>/dev/null || true
+python3 - "${1:-install}" <<'PY'
+import ipaddress
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
 
-cat > "$CFG" <<EOF
-{
-  "camera_ip": "$CAMERA_IP",
-  "camera_port": 8080,
-  "nas_path": "$BACKUP_DIR",
-  "auto_sync": true,
-  "poll_interval": 30
-}
-EOF
-exit 0
+env = os.environ
+cfg = Path(env["TRIM_PKGVAR"]) / "config.json"
+update = sys.argv[1] == "update"
+ip = env.get("wizard_new_camera_ip" if update else "wizard_camera_ip", "").strip()
+folder = env.get("wizard_new_backup_dir" if update else "wizard_backup_dir", "").strip()
+try:
+    if cfg.exists():
+        if not update or not (ip or folder):
+            sys.exit(0)
+        settings = json.loads(cfg.read_text(encoding="utf-8"))
+        if not isinstance(settings, dict):
+            raise ValueError("配置文件格式错误")
+    else:
+        settings = {"camera_port": 8080, "auto_sync": True, "poll_interval": 30}
+        if not ip:
+            raise ValueError("首次安装请填写相机 IP 地址")
+        if not folder:
+            folder = env.get("TRIM_DATA_SHARE_PATHS", "").split(":")[0] or str(Path(env["TRIM_PKGHOME"]) / "photos")
+    if ip:
+        settings["camera_ip"] = str(ipaddress.IPv4Address(ip))
+    if folder:
+        if not Path(folder).is_absolute():
+            raise ValueError("备份目录必须使用绝对路径")
+        settings["nas_path"] = folder
+        try:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            pass  # Custom shares can be authorized after installation.
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=cfg.parent, mode="w", encoding="utf-8", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, cfg)
+        finally:
+            tmp.unlink(missing_ok=True)
+except (OSError, ValueError) as error:
+    message = f"无法保存佳能备份设置：{error}"
+    if env.get("TRIM_TEMP_LOGFILE"):
+        Path(env["TRIM_TEMP_LOGFILE"]).write_text(message, encoding="utf-8")
+    sys.exit(message)
+PY

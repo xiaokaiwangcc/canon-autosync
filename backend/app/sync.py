@@ -574,7 +574,14 @@ class SyncEngine:
                 if (version is None and path in known) or path in uncertain:
                     deferred.append(href)
                 else:
-                    transfers.append((href, key, local_probe))
+                    sizes = {m["size"] for _, m in records.get(path, ())}
+                    if not sizes:
+                        reason = "no_record"
+                    elif version and version[0] not in sizes:
+                        reason = "size_changed"
+                    else:
+                        reason = "verification_mismatch"
+                    transfers.append((href, key, local_probe, reason))
             if epoch is not self._scan_epoch:
                 raise CardChanged()
             yield transfers, deferred
@@ -644,7 +651,9 @@ class SyncEngine:
                 continue
             if target.source and meta.get("source") and meta["source"] != target.source:
                 continue  # Never rebind a known different body.
-            if key is None or previous is None or target.file_id(href, previous) != key:
+            date_changed = (isinstance(previous, (list, tuple)) and previous[1] and version[1]
+                            and previous[1] != version[1])
+            if key is None or previous is None or target.file_id(href, previous) != key or date_changed:
                 # Address hashes are irreversible. Verify the local file instead
                 # of relying on the old IP being available after reinstallation.
                 try:
@@ -662,7 +671,7 @@ class SyncEngine:
                             new_id = target.file_id(href, version)
                         # With no serial keep the former address binding too, unless
                         # this is an upgrade of the current address's own ID.
-                        owned = key == target.file_id(href)
+                        owned = key == target.file_id(href) or (previous and target.file_id(href, previous) == key)
                         if key and not target.source and previous is None and version[2].startswith("head:"):
                             prefix = local_sample(Path(meta["dest"]), version[0], "prefix")
                             if prefix:
@@ -675,8 +684,6 @@ class SyncEngine:
                 continue
             stamp = None
             if isinstance(previous, (list, tuple)):
-                if previous[1] and version[1] and previous[1] != version[1]:
-                    continue
                 if previous[2] != version[2]:
                     mode, digest = version[2].split(":", 1)
                     if previous[2].startswith(mode + ":"):
@@ -748,12 +755,13 @@ class SyncEngine:
                     continue
                 self.phase = "transferring"
                 self.progress["total"] += len(transfers)
-                for cam_path, file_id, local_probe in transfers:
+                for cam_path, file_id, local_probe, reason in transfers:
                     if self._stop_requested:
                         raise SyncStopped()
                     try:
                         self.active_backup = None
-                        self.progress["current"] = cam_path
+                        self.progress.update(current=cam_path, reason=reason)
+                        log.info("下载原图 %s (%s)", cam_path, reason)
                         path = media_path(cam_path)
                         version = self.file_versions.get(path)
                         dest, size, file_id = await self._download(

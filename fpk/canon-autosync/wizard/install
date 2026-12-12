@@ -2,14 +2,14 @@
   {
     "stepTitle": "备份设置",
     "items": [
+      { "type": "tips", "helpText": "首次安装请填写相机 IP 和备份目录。若重装时保留了应用配置，将继续使用原设置，安装后可在应用内修改。" },
       {
         "type": "text",
         "field": "wizard_camera_ip",
         "label": "相机 IP 地址",
-        "initValue": "192.168.5.53",
+        "initValue": "",
         "rules": [
-          { "required": true, "message": "请输入相机 IP 地址" },
-          { "pattern": "^\\d{1,3}(\\.\\d{1,3}){3}$", "message": "IP 地址格式不正确" }
+          { "pattern": "^$|^\\d{1,3}(\\.\\d{1,3}){3}$", "message": "IP 地址格式不正确" }
         ]
       },
       {
@@ -18,8 +18,7 @@
         "label": "备份目录",
         "initValue": "",
         "rules": [
-          { "required": true, "message": "请输入备份目录" },
-          { "pattern": "^/", "message": "请输入以 / 开头的绝对路径" }
+          { "pattern": "^$|^/", "message": "请输入以 / 开头的绝对路径" }
         ]
       },
       {
