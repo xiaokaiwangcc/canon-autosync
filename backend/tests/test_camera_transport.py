@@ -108,6 +108,36 @@ class CameraTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(before[:2], after[:2])
             self.assertNotEqual(before[2], after[2])
 
+    async def test_missing_info_and_ignored_range_stream_is_bounded(self):
+        camera = CanonCamera("127.0.0.1")
+        payload = bytearray(b"x" * 200000)
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield bytes(payload[:65536])
+                raise AssertionError("Read beyond the prefix")
+        def serve(request):
+            if request.url.params.get("kind") == "info":
+                return httpx.Response(200, json={"filesize": len(payload)})
+            self.assertIn("range", request.headers)
+            return httpx.Response(200, stream=Body(), headers={"Content-Length": str(len(payload))})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            first = await camera.file_version(PHOTO, client)
+            self.assertEqual(first[:2], (len(payload), ""))
+            original = self.folder / "original.jpg"
+            original.write_bytes(payload)
+            self.assertEqual(first[2], "head:" + local_sample(original, len(payload), "head"))
+            payload[32000] = 42
+            self.assertNotEqual(first, await camera.file_version(PHOTO, client))
+
+    async def test_missing_info_rejects_inconsistent_ranges(self):
+        camera = CanonCamera("127.0.0.1")
+        def serve(request):
+            if request.url.params.get("kind") == "info":
+                return httpx.Response(200, content=b"{", headers={"Content-Type": "application/json"})
+            return httpx.Response(206, content=b"x" * 4096, headers={"Content-Range": "bytes 1-4096/50000"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            self.assertIsNone(await camera.file_version(PHOTO, client))
+
     def certificate(self, name):
         cert = self.folder / (name + ".pem")
         key = self.folder / (name + ".key")

@@ -3,13 +3,14 @@ import hashlib
 import logging
 import time
 from dataclasses import replace
+from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 
-from .backup import BackupTarget, local_sample, media_path, publish_backup, run_io
-from .ccapi import CanonCamera, CameraUnreachable, CapabilityUnsupported, EventPollUnsupported, SyncStopped
+from .backup import BackupTarget, local_sample, matches_legacy_backup, media_path, publish_backup, run_io
+from .ccapi import CanonCamera, CameraUnreachable, CapabilityUnsupported, EventPollUnsupported, HeadVersion, SyncStopped
 from .config import APP_VERSION, Config
 from .state import State
 
@@ -17,6 +18,20 @@ log = logging.getLogger("sync")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".cr3", ".cr2", ".heif", ".hif", ".mp4", ".mov"}
 INFO_REFRESH_INTERVAL = 60  # 电量/温度/卡状态刷新间隔（秒）
+
+
+@lru_cache(maxsize=8192)
+def _legacy_checksum(path, stamp):
+    """Avoid rehashing unchanged NAS files during repeated metadata outages."""
+    with path.open("rb") as source:
+        checksum = "sha256:" + hashlib.file_digest(source, "sha256").hexdigest()
+    if _file_stamp(path.stat()) != stamp:
+        raise ValueError("Backup changed during verification")
+    return checksum
+
+
+def _file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 class SyncEngine:
@@ -237,6 +252,7 @@ class SyncEngine:
 
     async def read_versions(self, cam, files, *, stoppable=False):
         versions = {}
+        target = self.backup_target()
         async with cam.client(timeout=cam.timeout) as client:
             for href in files:
                 if stoppable and self._stop_requested:
@@ -249,10 +265,96 @@ class SyncEngine:
                     continue
                 if path not in versions:
                     try:
-                        versions[path] = await cam.file_version(href, client)
+                        version = await cam.file_version(href, client)
+                        if isinstance(version, HeadVersion):
+                            # Legacy exclusions have no local file left to recheck.
+                            old = (version.size, version.date, version.legacy_prefix)
+                            version = old if self.state.is_ignored(target.file_id(href, old)) else version[:3]
+                        versions[path] = version
                     except (CameraUnreachable, httpx.HTTPError):
                         versions[path] = None
         return versions
+
+    def _match_backups(self, target, versions):
+        """Reconcile missing dates and pre-upgrade records before any original transfer."""
+        known = set()
+        uncertain = set()
+        matches = []
+        for key, meta in self.state.snapshot_synced(target.root):
+            if self._stop_requested:
+                raise SyncStopped()
+            href = meta["href"]
+            try:
+                path = media_path(href)
+            except ValueError:
+                continue
+            known.add(path)
+            version = versions.get(path)
+            if not version or version[0] != meta["size"]:
+                continue
+            new_id = target.file_id(href, version)
+            previous = meta.get("file_version")
+            if new_id == key and previous is None:
+                # Backfill pre-upgrade IDs while metadata is available.
+                matches.append((key, key, meta, version))
+            if self.state.is_synced(new_id) or self.state.is_ignored(new_id):
+                continue
+            if previous and target.file_id(href, previous) != key:
+                continue  # A different camera owns this record.
+            if isinstance(previous, (list, tuple)):
+                if previous[1] and version[1] and previous[1] != version[1]:
+                    continue
+                if previous[2] != version[2]:
+                    mode, digest = version[2].split(":", 1)
+                    if previous[2].startswith(mode + ":"):
+                        continue
+                    try:
+                        dest = target.checked_path(Path(meta["dest"]))
+                        if dest.stat().st_size != version[0] or local_sample(dest, version[0], mode) != digest:
+                            continue
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+                if previous[1]:
+                    # Keep the stronger dated identity through a temporary info outage.
+                    versions[path] = tuple(previous)
+                    continue
+            elif key == target.file_id(href) and version[1]:
+                if not matches_legacy_backup(target, meta, version):
+                    continue
+            else:
+                # Older full-download fallbacks stored only a hash-derived ID.
+                # Prove ownership locally instead of fetching the camera original.
+                try:
+                    dest = target.checked_path(Path(meta["dest"]))
+                    mode, digest = version[2].split(":", 1)
+                    if dest.stat().st_size != version[0] or local_sample(dest, version[0], mode) != digest:
+                        continue
+                    if mode == "head" and version[1] and previous is None:
+                        old = (version[0], version[1], "prefix:" + local_sample(dest, version[0], "prefix"))
+                        if target.file_id(href, old) == key:
+                            matches.append((key, new_id, meta, version))
+                            continue
+                    checksum = _legacy_checksum(dest, _file_stamp(dest.stat()))
+                    if target.file_id(href, checksum) != key:
+                        # Pre-upgrade dated IDs cannot be reconstructed without a date.
+                        # Never claim a different camera's record or download to compare.
+                        if not version[1] and previous is None:
+                            uncertain.add(path)
+                        continue
+                except (OSError, ValueError, RuntimeError):
+                    continue
+            matches.append((key, new_id, meta, version))
+        for key, href, previous in self.state.ignored_versions(target.root):
+            if target.file_id(href, previous) != key:
+                continue
+            path = media_path(href)
+            known.add(path)
+            version = versions.get(path)
+            if not version or not isinstance(previous, (list, tuple)):
+                continue
+            if previous[0] == version[0] and previous[2] == version[2] and not (previous[1] and version[1]):
+                versions[path] = tuple(previous)
+        return known, matches, uncertain
 
     def current_id(self, target, href):
         return target.file_id(href, self.file_versions.get(media_path(href)))
@@ -274,7 +376,12 @@ class SyncEngine:
             target = self.backup_target()
             cam = self.camera()
             files = await cam.list_all_files()
-            self.file_versions = await self.read_versions(cam, files, stoppable=True)
+            versions = await self.read_versions(cam, files, stoppable=True)
+            known, matches, uncertain = await run_io(self._match_backups, target, versions)
+            async with self.backup_lock:
+                for old, new, meta, version in matches:
+                    self.state.upgrade_version(old, new, meta, version)
+            self.file_versions = versions
             self.camera_files = files
             pending = self.pending_files(target)
             self.pending_count = len(pending)
@@ -284,6 +391,7 @@ class SyncEngine:
             deleted = 0
             delete_failed = 0
             failed: list[tuple[str, str]] = []
+            unverified = 0
             for cam_path, file_id, _ in pending:
                 if self._stop_requested:
                     log.info("同步已手动停止（已完成 %d/%d）", self.progress["done"], len(pending))
@@ -291,7 +399,12 @@ class SyncEngine:
                 try:
                     self.active_backup = None
                     self.progress["current"] = cam_path
-                    version = self.file_versions.get(media_path(cam_path))
+                    path = media_path(cam_path)
+                    version = self.file_versions.get(path)
+                    if (version is None and path in known) or path in uncertain:
+                        unverified += 1
+                        failed.append((cam_path, "无法核对相机文件"))
+                        continue
                     dest, size, file_id = await self._download(cam, target, cam_path, file_id, version)
                     if dest is None:
                         self.pending_count = max(0, self.pending_count - 1)
@@ -320,7 +433,12 @@ class SyncEngine:
                     failed.append((cam_path, str(e)))
                     log.warning("备份失败，跳过后继续：%s（%s）", cam_path, e)
             self.state.set_last_sync()
-            if failed:
+            if unverified:
+                self.state.set_error(
+                    f"{len(failed)} 个文件待重试，其中 {unverified} 个同名文件缺少核对信息，已暂缓下载。请保持相机连接。",
+                    f"{len(failed)} files pending retry. Could not verify {unverified} previously seen paths. Keep the camera connected.",
+                )
+            elif failed:
                 count, first_path = len(failed), failed[0][0]
                 self.state.set_error(
                     f"{count} 个文件备份失败，将在下次同步时重试：{first_path}",
@@ -391,7 +509,7 @@ class SyncEngine:
             async with self.backup_lock:
                 published = await run_io(publish_backup, target, temp, dest, file_id)
                 self.active_backup = str(published)
-                self.state.mark_synced(file_id, size, published, href=href, root=target.root)
+                self.state.mark_synced(file_id, size, published, href=href, root=target.root, version=version)
             return published, size, file_id
         finally:
             try:
