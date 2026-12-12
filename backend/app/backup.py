@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
@@ -96,10 +97,70 @@ def local_sample(path, size, mode):
     return digest.hexdigest()
 
 
+def unindexed_backups(target, paths, claimed):
+    """Find only originals and collision copies in the listed camera directories."""
+    folders = {}
+    for path, href in paths.items():
+        folders.setdefault(path.parent, {})[path.name] = (path, href)
+    for folder, wanted in folders.items():
+        directory = target.root / folder
+        try:
+            if folder != Path("."):
+                target.checked_path(directory)
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name not in wanted:
+                        name = re.sub(r"~[0-9a-f]{12}(?:-[0-9]+)?(?=\.[^.]+$)", "", name)
+                    if name not in wanted or Path(entry.path) in claimed:
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    path, href = wanted[name]
+                    yield path, {"href": href, "root": str(target.root), "dest": entry.path,
+                                 "size": info.st_size,
+                                 "synced_at": datetime.fromtimestamp(info.st_mtime).isoformat(timespec="seconds")}
+        except (FileNotFoundError, ValueError, RuntimeError):
+            continue  # prepare_directory rejects escapes before download.
+
+
+def verified_local_copy(target, meta, version):
+    """Compare actual NAS bytes, never infer a match from a path or timestamp."""
+    dest = Path(meta["dest"])
+    if dest.is_symlink():
+        return False
+    dest = target.checked_path(dest)
+    before = dest.stat()
+    size, date, sample = version
+    mode, digest = sample.split(":", 1)
+    if not stat.S_ISREG(before.st_mode) or before.st_size != size or size != meta["size"]:
+        return False
+    if mode not in ("head", "ranges") and not (mode == "prefix" and size <= SAMPLE_BYTES):
+        return False
+    previous = meta.get("file_version")
+    if isinstance(previous, (list, tuple)):
+        if previous[1] and date and previous[1] != date:
+            return False
+        if previous[2].startswith(mode + ":") and previous[2] != sample:
+            return False
+    if local_sample(dest, size, mode) != digest:
+        return False
+    if date and not (isinstance(previous, (list, tuple)) and previous[1]):
+        taken = _original_time(dest)
+        if taken and taken != datetime.fromisoformat(date).strftime("%Y:%m:%d %H:%M:%S"):
+            return False
+    after = dest.stat()
+    if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns or after.st_size != size:
+        raise OSError("Backup changed during verification")
+    return True
+
+
 def matches_legacy_backup(target, meta, version):
     """Legacy state lacks camera timestamps. Read the original EXIF, never NAS mtime."""
-    from PIL import Image, TiffImagePlugin
-
     try:
         path = target.checked_path(Path(meta["dest"]))
         if not path.is_file() or path.stat().st_size != meta["size"] or meta["size"] != version[0]:
@@ -110,6 +171,15 @@ def matches_legacy_backup(target, meta, version):
         if version[0] <= 3 * SAMPLE_BYTES:
             return True  # The sample covers the entire file.
         expected = datetime.fromisoformat(version[1]).strftime("%Y:%m:%d %H:%M:%S")
+        return _original_time(path) == expected
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return False
+
+
+def _original_time(path):
+    from PIL import Image, TiffImagePlugin
+
+    try:
         if path.suffix.lower() == ".cr3":
             # Canon puts the Exif IFD in a CMT2 box with its own TIFF header.
             with path.open("rb") as source:
@@ -124,14 +194,14 @@ def matches_legacy_backup(target, meta, version):
                 directory = TiffImagePlugin.ImageFileDirectory_v2(prefix)
                 tiff.seek(int.from_bytes(prefix[4:], "little" if prefix[:2] == b"II" else "big"))
                 directory.load(tiff)
-                if directory.get(36867) == expected:
-                    return True
-            return False
+                if directory.get(36867):
+                    return directory.get(36867)
+            return None
         with Image.open(path) as image:
             exif = image.getexif()
-            return exif.get_ifd(0x8769).get(36867, exif.get(36867)) == expected
+            return exif.get_ifd(0x8769).get(36867, exif.get(36867))
     except (OSError, ValueError, TypeError, IndexError, KeyError, SyntaxError):
-        return False
+        return None
 
 
 async def run_io(fn, *args):

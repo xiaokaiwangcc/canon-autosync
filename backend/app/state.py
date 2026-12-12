@@ -145,14 +145,21 @@ class State:
                 self._schedule_flush()
             return True
 
-    def upgrade_version(self, old, new, meta, version):
+    def upgrade_version(self, old, new, meta, version, *, source=None, preserve=False):
         """Move a verified record only if it was not deleted while reading the NAS."""
         with self._lock:
             records = self._data["synced"]
-            if records.get(old) is not meta or (old != new and new in records) or new in self._data["ignored"]:
-                return
-            records[new] = {**records.pop(old), "file_version": version}
+            if (old != new and new in records) or new in self._data["ignored"]:
+                return False
+            if old is not None and records.get(old) is not meta:
+                return False
+            if old is None or preserve:
+                self._synced_counts[meta["root"]] += 1
+            else:
+                records.pop(old)
+            records[new] = {**meta, "file_version": version, "source": source}
             self._schedule_flush()
+            return True
 
     def is_synced(self, path: str) -> bool:
         return path in self._data["synced"]
@@ -189,13 +196,14 @@ class State:
                 self._schedule_flush()
             return meta
 
-    def mark_synced(self, file_id: str, size: int, dest: Path, *, href: str, root: Path, version=None):
+    def mark_synced(self, file_id: str, size: int, dest: Path, *, href: str, root: Path, version=None, source=None):
         with self._lock:
             if file_id not in self._data["synced"]:
                 self._synced_counts[str(root)] += 1
             self._data["synced"][file_id] = {
                 "size": size,
                 "file_version": version,
+                "source": source,
                 "dest": str(dest),
                 "href": href,
                 "root": str(root),
