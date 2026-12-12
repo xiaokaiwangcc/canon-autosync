@@ -183,6 +183,7 @@ async def link_camera_backups(old: LegacyCameraAddress):
         if engine.backup_lock.locked() or not state.relink_backups(matches, ignored, target.root):
             raise HTTPException(409, "匹配记录已变化，请重新预览")
         await save_state()
+        engine.invalidate_scan()
         engine.camera_files = files
         engine.file_versions = versions
         engine.recount_pending()

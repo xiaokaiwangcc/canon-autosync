@@ -115,7 +115,8 @@ h1 { font-size: 19px; font-weight: 650; letter-spacing: .3px; }
   color: #c2410c; border-radius: 8px; padding: 9px 12px; font-size: 12px; margin-bottom: 12px;
 }
 
-.progress-wrap { margin-bottom: 5px; }
+.sync-step { margin: 12px 0; font-size: 13px; font-weight: 500; }
+.sync-step .progress-bar { margin-top: 6px; }
 .progress-bar { height: 5px; border-radius: 99px; background: #e5e7eb; overflow: hidden; }
 .progress-bar > div {
   height: 100%; border-radius: 99px;

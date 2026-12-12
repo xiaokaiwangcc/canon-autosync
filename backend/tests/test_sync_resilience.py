@@ -64,7 +64,7 @@ class _FakeCamera(CanonCamera):
     async def device_info(self):
         return {}
 
-    async def list_all_files(self):
+    async def list_all_files(self, *, on_directory=None):
         return self.paths
 
     async def download(self, path, dest, **kwargs):
@@ -126,6 +126,18 @@ class CCAPIContentsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(camera.capabilities()["endpoints"]["contents"],
                          "/ccapi/ver110/contents")
+
+    async def test_listing_reports_progress_before_each_directory(self):
+        root = "/ccapi/ver130/contents"
+        camera = _RoutingCamera({
+            "/ccapi/": _Response({"message": "Welcome to CCAPI"}),
+            root + "?kind=chunked&order=desc": _Response({"path": [root + "/a.jpg", root + "/sd"]}),
+            root + "/sd?kind=chunked&order=desc": _Response({"path": [root + "/sd/b.jpg"]}),
+        })
+        seen = []
+        files = await camera.list_all_files(on_directory=lambda path, count: seen.append((path, count)))
+        self.assertEqual(seen, [(root, 0), (root + "/sd", 1)])
+        self.assertEqual(len(files), 2)
 
     async def test_falls_back_across_contents_versions(self):
         camera = _RoutingCamera({

@@ -339,7 +339,7 @@ class CanonCamera:
             paths.extend(chunk_paths)
         return paths
 
-    async def list_all_files(self) -> list[str]:
+    async def list_all_files(self, *, on_directory: Callable[[str, int], None] | None = None) -> list[str]:
         cached = self._endpoint_cache.get("contents")
         roots = list(dict.fromkeys([
             *([cached] if cached else []),
@@ -348,7 +348,7 @@ class CanonCamera:
         last_missing: httpx.HTTPStatusError | None = None
         for root in roots:
             try:
-                files = await self._walk_contents(root)
+                files = await self._walk_contents(root, on_directory)
                 self._endpoint_cache["contents"] = root
                 return files
             except httpx.HTTPStatusError as e:
@@ -359,11 +359,13 @@ class CanonCamera:
             raise last_missing
         raise CameraUnreachable("相机未提供可用的 contents 接口")
 
-    async def _walk_contents(self, root: str) -> list[str]:
+    async def _walk_contents(self, root: str, on_directory=None) -> list[str]:
         files: list[str] = []
         queue = [root]
         while queue:
             current = queue.pop()
+            if on_directory:
+                on_directory(current, len(files))
             for href in await self.list_dir(current):
                 name = href.rsplit("/", 1)[-1]
                 if "." in name:
