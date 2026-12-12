@@ -84,16 +84,196 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.camera.file_version.reset_mock()
         return files
 
+    def seed_serial_records(self, count=30):
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        self.engine.camera_info["device"] = self.camera.device_info.return_value
+        self.target = self.engine.backup_target()
+        files = [PHOTO.replace("0001", f"{n:04}") for n in range(count)]
+        self.camera.list_all_files.return_value = files
+        self.engine.camera_info["storage"] = {"storagelist": [
+            {"name": "card1", "maxsize": 100000, "spacesize": 90000, "contentsnumber": count}
+        ]}
+        version = self.camera.file_version.return_value
+        for href in files:
+            dest = self.target.root / media_path(href)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"photo")
+            self.state.mark_synced(self.target.file_id(href, version), 5, dest, href=href,
+                                   root=self.target.root, version=version)
+        self.camera.download = AsyncMock(side_effect=AssertionError("Unexpected original request"))
+        return files
+
+    def restart_engine(self):
+        storage = self.engine.camera_info["storage"]
+        self.state = State(self.config)
+        self.engine = SyncEngine(self.config, self.state)
+        self.engine.camera_info["storage"] = storage
+        self.engine.camera = lambda: self.camera
+        self.camera.file_version.reset_mock()
+
+    async def test_upgrade_reinstall_and_ip_change_use_five_camera_checks(self):
+        files = self.seed_serial_records()
+        db = self.target.root / ".canon-autosync" / "cache.db"
+        await self.state.flush(force=True)
+        self.assertFalse(db.exists())
+        first = await self.engine.sync_once(automatic=True)
+        self.assertEqual((first["downloaded"], first["failed"]), (0, 0))
+        self.assertEqual(self.camera.file_version.await_count, 5)
+        self.assertTrue(db.is_file())
+        first_checks = {c.args[0] for c in self.camera.file_version.await_args_list}
+        self.assertTrue({files[0], files[15], files[-1]} <= first_checks)
+        self.state_file.unlink()  # FPK data was cleared, NAS directory survived.
+        self.config = self.config.model_copy(update={"camera_ip": "192.0.2.10", "delete_after_sync": True})
+        self.restart_engine()
+        result = await self.engine.sync_once(automatic=True)
+        self.assertEqual((result["downloaded"], result["failed"], result["deleted"]), (0, 0, 0))
+        self.assertEqual(self.engine.scan["cached"], 25)
+        self.assertEqual(self.engine.scan["linked"], 30)
+        self.assertEqual(self.camera.file_version.await_count, 5)
+        self.assertNotEqual(first_checks, {c.args[0] for c in self.camera.file_version.await_args_list})
+        self.assertEqual(State(self.config).synced_count(self.target.root), 30)
+        self.camera.file_version.reset_mock()
+        stamp = db.stat().st_mtime_ns
+        await self.engine.sync_once(automatic=True)
+        self.camera.file_version.assert_not_awaited()
+        self.assertEqual(db.stat().st_mtime_ns, stamp)
+        self.camera.download.assert_not_awaited()
+        self.camera.delete.assert_not_awaited()
+
+    async def test_reinstall_after_single_transfer_failure_retries_only_that_photo(self):
+        files = self.seed_serial_records()
+        new = PHOTO.replace("0001", "0030")
+        files.append(new)
+        self.engine.camera_info["storage"]["storagelist"][0]["contentsnumber"] = len(files)
+        self.camera.download.side_effect = OSError("Interrupted transfer")
+        self.assertEqual((await self.engine.sync_once(automatic=True))["failed"], 1)
+        self.state_file.unlink()
+        self.restart_engine()
+
+        async def download(href, dest, **kwargs):
+            self.assertEqual(href, new)
+            return dest.write_bytes(b"photo")
+
+        self.camera.download.side_effect = download
+        result = await self.engine.sync_once(automatic=True)
+        self.assertEqual((result["failed"], result["downloaded"]), (0, 1))
+        self.assertEqual(self.camera.file_version.await_count, 6)
+        self.assertEqual(self.engine.scan["cached"], 25)
+        self.assertEqual([call.args[0] for call in self.camera.download.await_args_list], [new, new])
+
+    async def test_reinstall_missing_local_sample_still_detects_card_replacement(self):
+        files = self.seed_serial_records()
+        await self.engine.sync_once(automatic=True)
+        self.state_file.unlink()
+        (self.target.root / media_path(files[7])).unlink()
+        self.restart_engine()
+        original = self.camera.file_version.return_value
+        replacement = (*original[:2], "prefix:" + hashlib.sha256(b"other").hexdigest())
+        changed = {files[7], files[13]}
+        self.camera.file_version.side_effect = lambda href, client: replacement if href in changed else original
+
+        async def download(href, dest, **kwargs):
+            self.assertIn(href, changed)
+            return dest.write_bytes(b"other")
+
+        self.camera.download.side_effect = download
+        result = await self.engine.sync_once(automatic=True)
+        self.assertEqual((result["failed"], result["downloaded"]), (0, 2))
+        self.assertEqual(self.camera.file_version.await_count, 30)
+        self.assertEqual((self.target.root / media_path(files[13])).read_bytes(), b"photo")
+
+    async def test_persistent_cache_swap_and_manual_bypass(self):
+        files = self.seed_serial_records()
+        await self.engine.sync_once(automatic=True)
+        self.restart_engine()
+        changed = {files[15], files[11]}
+        original = self.camera.file_version.return_value
+        version = (*original[:2], "prefix:" + hashlib.sha256(b"other").hexdigest())
+        self.camera.file_version.side_effect = lambda href, client: version if href in changed else original
+        async def download(href, dest, **kwargs):
+            self.assertIn(href, changed)
+            return dest.write_bytes(b"other")
+        self.camera.download.side_effect = download
+        self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 2)
+        self.assertEqual(self.camera.file_version.await_count, 30)
+        for href in changed:
+            self.assertEqual((self.target.root / media_path(href)).read_bytes(), b"photo")
+        self.restart_engine()
+        self.engine.camera_info["storage"]["storagelist"][0]["serialnumber"] = "another"
+        self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 0)
+        self.assertEqual(self.camera.file_version.await_count, 30)
+        self.restart_engine()
+        self.assertEqual((await self.engine.sync_once())["downloaded"], 0)
+        self.assertEqual(self.camera.file_version.await_count, 30)
+        self.assertEqual(self.camera.download.await_count, 2)
+
+    async def test_restarts_advance_probes_until_silent_swap_is_found(self):
+        files = self.seed_serial_records()
+        await self.engine.sync_once(automatic=True)
+        original = self.camera.file_version.return_value
+        replacement = (*original[:2], "prefix:" + hashlib.sha256(b"other").hexdigest())
+        # Only one photo differs, away from the first, middle and last names.
+        candidates = [p for p in self.engine.file_versions
+                      if p not in {media_path(files[i]) for i in (0, 15, -1)}]
+        changed = next(href for href in files if media_path(href) == candidates[7])
+        self.camera.file_version.side_effect = lambda href, client: replacement if href == changed else original
+
+        async def download(href, dest, **kwargs):
+            self.assertEqual(href, changed)
+            return dest.write_bytes(b"other")
+
+        self.camera.download.side_effect = download
+        for attempt in range(4):
+            self.restart_engine()
+            result = await self.engine.sync_once(automatic=True)
+            self.assertEqual(result["failed"], 0)
+            self.assertEqual(result["downloaded"], int(attempt == 3))
+            self.assertEqual(self.camera.file_version.await_count, 30 if attempt == 3 else 5)
+        self.assertEqual((self.target.root / media_path(changed)).read_bytes(), b"photo")
+        self.restart_engine()
+        self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 0)
+        self.camera.download.assert_awaited_once()
+
+    async def test_cache_corruption_and_interruption_are_safe(self):
+        import sqlite3
+        from contextlib import closing
+
+        self.seed_serial_records()
+        db = self.target.root / ".canon-autosync" / "cache.db"
+        await self.engine.sync_once(automatic=True)
+        self.restart_engine()
+        async def stop(href, client):
+            self.engine.request_stop()
+            return self.camera.file_version.return_value
+        self.camera.file_version.side_effect = stop
+        before = db.read_bytes()
+        self.assertTrue((await self.engine.sync_once(automatic=True))["stopped"])
+        self.assertEqual(db.read_bytes(), before)
+        self.camera.file_version.side_effect = None
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("UPDATE scans SET digest='bad'")
+        self.restart_engine()
+        self.assertEqual((await self.engine.sync_once(automatic=True))["failed"], 0)
+        self.assertEqual(self.camera.file_version.await_count, 30)
+        self.restart_engine()
+        self.assertEqual((await self.engine.sync_once(automatic=True))["failed"], 0)
+        self.assertEqual(self.camera.file_version.await_count, 5)
+        self.camera.download.assert_not_awaited()
+
     async def test_automatic_poll_rotates_checks_and_always_checks_new_files(self):
         # Test the fast-link schedule independently of OS HTTP client setup time.
         self.enterContext(patch("app.sync.perf_counter", return_value=0.0))
         files = await self.prime_auto_scan(411)
         self.camera.download = AsyncMock(side_effect=AssertionError("Unexpected download"))
         visited = set()
-        for _ in range(20):
+        for _ in range(3):
             self.assertEqual((await self.engine.sync_once(automatic=True))["failed"], 0)
-            self.assertEqual(self.camera.file_version.await_count, 21)
-            self.assertEqual(self.engine.scan["cached"], 390)
+        self.camera.file_version.assert_not_awaited()
+        for _ in range(137):
+            self.engine._last_review -= 301
+            self.assertEqual((await self.engine.sync_once(automatic=True))["failed"], 0)
+            self.assertEqual(self.camera.file_version.await_count, 3)
+            self.assertEqual(self.engine.scan["cached"], 408)
             visited.update(call.args[0] for call in self.camera.file_version.await_args_list)
             self.camera.file_version.reset_mock()
         self.assertEqual(visited, set(files))
@@ -118,7 +298,7 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.engine.camera_info["storage"]["storagelist"][0]["contentsnumber"] += 1
         added = next_photo
         self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 1)
-        self.assertEqual(self.camera.file_version.await_count, 22)
+        self.assertEqual(self.camera.file_version.await_count, 1)
 
     async def test_reconnect_during_review_cannot_publish_stale_cache(self):
         await self.prime_auto_scan(40)
@@ -126,6 +306,7 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.engine.invalidate_scan()
             return self.camera.file_version.return_value
         self.camera.file_version.side_effect = reconnect
+        self.engine._last_review -= 301
         result = await self.engine.sync_once(automatic=True)
         self.assertEqual(result["reason"], "card_changed")
         self.assertIsNone(self.engine._scan_context)
@@ -172,9 +353,11 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             return 5
         self.camera.file_version.side_effect = sample
         self.camera.download = download
+        self.engine._last_review -= 301
         self.engine._probe_seconds = 2.5
         with patch("app.sync.perf_counter", side_effect=[0, 2.5]):
             self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 0)
+        self.engine._last_review -= 301
         self.assertEqual(self.engine.scan["cached"], 410)
         self.assertEqual(self.camera.file_version.await_count, 1)
         self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 1)
@@ -344,7 +527,9 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             return 5
         self.camera.file_version.side_effect = sample
         self.camera.download = AsyncMock(side_effect=download)
+        self.engine._last_review -= 301
         self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 0)
+        self.engine._last_review -= 301
         self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 2)
         self.assertEqual(self.engine.scan["done"], 40)
         self.assertEqual(self.engine.scan["cached"], 0)
@@ -359,7 +544,7 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.camera.file_version.reset_mock()
             self.assertEqual((await self.engine.sync_once(automatic=automatic))["failed"], 0)
             self.assertEqual(self.camera.file_version.await_count, count)
-        await check(1)
+        await check(0)
         await check(12, automatic=False)
         self.engine.camera_info["storage"]["storagelist"][0]["spacesize"] -= 1
         await check(12)
@@ -373,12 +558,13 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         await check(11)
         self.engine._clear_info()
         await check(11)
-        await check(1)
+        await check(0)
 
     async def test_sampling_mode_change_only_expands_once(self):
         await self.prime_auto_scan(40)
         self.camera.file_version.return_value = (5, "", "ranges:" + hashlib.sha256(b"photo").hexdigest())
-        for expected in (40, 2, 2):
+        for expected in (40, 3, 3):
+            self.engine._last_review -= 301
             self.camera.file_version.reset_mock()
             result = await self.engine.sync_once(automatic=True)
             self.assertEqual((result["downloaded"], result["failed"]), (0, 0))
@@ -448,6 +634,7 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.engine.request_stop()
             return self.camera.file_version.return_value
         self.camera.file_version.side_effect = stop
+        self.engine._last_review -= 301
         self.assertTrue((await self.engine.sync_once(automatic=True))["stopped"])
         self.assertEqual(self.engine.status()["phase"], "stopped")
         self.camera.file_version.side_effect = None
@@ -486,6 +673,7 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.camera.device_info.return_value = {"serialnumber": "R7"}
         self.camera.download = AsyncMock(side_effect=AssertionError("Identical original"))
         for date, mode in [("2026-09-06T12:00:02", "head"), ("2026-09-06T04:00:02+00:00", "ranges")]:
+            self.engine._handle_card_event({"storagechanged": True})
             self.camera.file_version.return_value = (size, date, mode + ":" + local_sample(dest, size, mode))
             result = await self.engine.sync_once(automatic=True)
             self.assertEqual((result["failed"], result["downloaded"]), (0, 0))
@@ -504,6 +692,7 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.engine.progress["reason"], "verification_mismatch")
             return path.write_bytes(replacement)
         self.camera.download.side_effect = download
+        self.engine._handle_card_event({"storagechanged": True})
         self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 1)
         self.camera.download.assert_awaited_once()
         self.assertNotEqual(dest.read_bytes(), replacement)
@@ -647,6 +836,7 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             path.with_name(path.stem + "~123456abcdef.JPG").write_bytes(b"other")
         new = (*old[:2], "prefix:" + hashlib.sha256(b"other").hexdigest())
         self.camera.file_version.side_effect = lambda href, client: new if href in changed else old
+        self.engine._last_review -= 301
         self.camera.download = AsyncMock(side_effect=AssertionError("Collision copy exists"))
         result = await self.engine.sync_once(automatic=True)
         self.assertEqual((result["downloaded"], result["failed"]), (0, 0))

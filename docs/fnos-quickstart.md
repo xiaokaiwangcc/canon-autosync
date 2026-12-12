@@ -1,6 +1,6 @@
 # 把佳能相机的照片和视频自动备份到飞牛 fnOS
 
-Canon AutoSync 从相机的 Camera Control API（CCAPI）读取照片和视频，按相机目录结构备份到 NAS。教程使用 v1.2.10 的 fnOS 安装包。该版本在 fnOS 上的实机结果待补充，可以先参考已有的 EOS R7 历史记录。 [下载 v1.2.10 FPK](https://github.com/xiaokaiwangcc/canon-autosync/releases/download/v1.2.10/canon-autosync.fpk) · [EOS R7 实测记录](ccapi-compatibility.md#实机兼容记录)
+Canon AutoSync 从相机的 Camera Control API（CCAPI）读取照片和视频，按相机目录结构备份到 NAS。教程使用 v1.2.11 的 fnOS 安装包。该版本在 fnOS 上的实机结果待补充，可以先参考已有的 EOS R7 历史记录。 [下载 v1.2.11 FPK](https://github.com/xiaokaiwangcc/canon-autosync/releases/download/v1.2.11/canon-autosync.fpk) · [EOS R7 实测记录](ccapi-compatibility.md#实机兼容记录)
 
 ## 1. 确认 NAS 能访问相机的 CCAPI
 
@@ -17,14 +17,14 @@ curl -fsS --max-time 10 'http://192.168.1.50:8080/ccapi'
 ## 2. 安装 FPK 并授权备份目录
 
 1. 用管理员账号打开飞牛 **文件管理**，创建用于备份的文件夹。右键该文件夹，选择 **详细信息 → 复制原始路径**，得到以 `/` 开头的 NAS 路径。
-2. 打开飞牛 **应用中心 → 手动安装**，上传 [v1.2.10 的 canon-autosync.fpk](https://github.com/xiaokaiwangcc/canon-autosync/releases/download/v1.2.10/canon-autosync.fpk)。在「备份设置」向导中填写相机 IP 和上一步复制的目录。保留应用数据重装时会沿用已保存的配置；完全清除应用数据后需要重新填写。飞牛配置向导留空的字段不会修改，当前值可在应用内「设置」查看。首次安装默认相机端口为 `8080`，相机使用其他端口时可在设置中调整。
+2. 打开飞牛 **应用中心 → 手动安装**，上传 [v1.2.11 的 canon-autosync.fpk](https://github.com/xiaokaiwangcc/canon-autosync/releases/download/v1.2.11/canon-autosync.fpk)。在「备份设置」向导中填写相机 IP 和上一步复制的目录。保留应用数据重装时会沿用已保存的配置；完全清除应用数据后需要重新填写。飞牛配置向导留空的字段不会修改，当前值可在应用内「设置」查看。首次安装默认相机端口为 `8080`，相机使用其他端口时可在设置中调整。
 3. 在飞牛 **设置 → 应用设置 → 佳能备份** 中打开 **访问权限** 或 **授权目录**，添加刚才的备份目录并授予读写权限。首次启动会使用飞牛的 Python 3.12 运行时安装依赖，请让 NAS 能访问 Python 包源。 [安装向导](../fpk/canon-autosync/wizard/install) · [依赖安装脚本](../fpk/canon-autosync/cmd/setup_env)
 
 ## 3. 打开「佳能备份」
 
 从飞牛桌面打开「佳能备份」。能访问 NAS 的 `8315` 端口的设备也能免密查看备份和修改设置。运行数据和日志位于 `/var/apps/canon-autosync/var`。
 
-**从旧版升级且已有备份时**，升级前先关闭自动同步并停止当前传输。升级后保持原备份目录，连接当前机身，在 **设置 → 关联旧备份** 输入以前使用的相机 IP 和端口，预览后确认。已核实的记录会关联到机身。无法核实的文件会继续备份；只有路径的历史忽略项可以逐条勾选。处理完再开启自动同步。
+**升级或重装 FPK 时**，保留备份根目录下的隐藏目录 `.canon-autosync`，安装后选回原备份根目录。自动同步会按机身序列号恢复缓存并抽查旧文件。没有可用缓存时，会尝试关联已有记录和本地备份。仍有未关联的旧地址记录时，可在 **设置 → 关联旧备份** 输入原 IP 和端口，预览后确认。换卡后如需立即核对同名照片，请点「立即同步（整卡核对）」。
 
 在 **设置** 检查相机地址和备份目录。首次验证请保持「同步后清理卡上文件」关闭。
 

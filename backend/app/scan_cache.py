@@ -1,0 +1,111 @@
+"""Disposable, per-camera scan checkpoints. Never store a destination or a deletion decision."""
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from .backup import media_path
+
+log = logging.getLogger("sync")
+_SCHEMA = 1
+
+
+def _database(target):
+    folder = target.root / ".canon-autosync"
+    path = folder / "cache.db"
+    if folder.is_symlink() or any(Path(str(path) + suffix).is_symlink()
+                                  for suffix in ("", "-journal", "-wal", "-shm")):
+        raise ValueError("Unsafe cache path")
+    target.checked_path(path)
+    return path
+
+
+def _key(target):
+    return hashlib.sha256(target.source.encode()).hexdigest()
+
+
+def _version(value):
+    if (not isinstance(value, (list, tuple)) or len(value) != 3
+            or type(value[0]) is not int or value[0] <= 0
+            or not isinstance(value[1], str) or not isinstance(value[2], str)
+            or not re.fullmatch(r"(head|ranges|prefix):[0-9a-f]{64}", value[2])):
+        return None
+    return tuple(value)
+
+
+def read_checkpoint(target, paths, context, state, consistent):
+    """Resolve saved names only through the live listing. Keep insertion order as the cursor."""
+    try:
+        db = _database(target)
+        if not db.exists():
+            return _bootstrap(target, paths, state)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            record = conn.execute("SELECT payload, digest FROM scans WHERE camera=?", (_key(target),)).fetchone()
+        if record is None:
+            return {}
+        payload, digest = record
+        if hashlib.sha256(payload.encode()).hexdigest() != digest:
+            raise ValueError("Invalid cache checksum")
+        data = json.loads(payload)
+        if data["schema"] != _SCHEMA:
+            return {}
+        identity = tuple(tuple(card) for card in data["cards"])
+        counters = tuple(tuple(card) for card in data["counters"])
+        previous = ((target, identity), counters)
+        rows = data["files"]
+        if not consistent(previous, context, len(paths) - len(rows)):
+            return {}
+        live = {path.as_posix(): path for path in paths}
+        ordered = {}
+        for name, version, observed in rows:
+            if name not in live or live[name] in ordered:
+                return {}
+            ordered[live[name]] = (_version(version), _version(observed))
+        return ordered
+    except (OSError, sqlite3.Error, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as error:
+        log.warning("无法读取目录缓存，将重新核对：%s", error)
+        return {}
+
+
+def _bootstrap(target, paths, state):
+    """First upgrade: use only unambiguous records already bound to this serial."""
+    found = {}
+    for key, meta in state.snapshot_synced(target.root):
+        version = _version(meta.get("file_version"))
+        if not version:
+            continue
+        try:
+            path = media_path(meta["href"])
+        except ValueError:
+            continue
+        if path in paths and target.file_id(paths[path], version) == key:
+            found[path] = (version, version) if path not in found else (None, None)
+    return found
+
+
+def save_checkpoint(target, context, versions, observed, state):
+    try:
+        db = _database(target)
+        db.parent.mkdir(exist_ok=True)
+        rows = []
+        for path, value in versions.items():
+            version = _version(value)
+            if version:
+                key = target.file_id("/ccapi/ver100/contents/" + path.as_posix(), version)
+                if not (state.is_synced(key) or state.is_ignored(key)):
+                    version = None
+            rows.append((path.as_posix(), version, _version(observed.get(path))))
+        payload = json.dumps({"schema": _SCHEMA, "saved_at": time.time(), "cards": context[0][1],
+                              "counters": context[1], "files": rows}, separators=(",", ":"))
+        with closing(sqlite3.connect(db, timeout=1)) as conn, conn:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("CREATE TABLE IF NOT EXISTS scans (camera TEXT PRIMARY KEY, payload TEXT, digest TEXT)")
+            conn.execute("INSERT OR REPLACE INTO scans VALUES (?, ?, ?)",
+                         (_key(target), payload, hashlib.sha256(payload.encode()).hexdigest()))
+    except (OSError, sqlite3.Error, RuntimeError, ValueError, TypeError) as error:
+        log.warning("无法保存目录缓存，备份不受影响：%s", error)
