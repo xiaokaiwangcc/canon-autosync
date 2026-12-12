@@ -123,6 +123,24 @@ class State:
         self._retry_scheduled = False
         await self._flush_background()
 
+    def relink_backups(self, matches, ignored, root):
+        with self._lock:
+            records = self._data["synced"]
+            ignores = self._data["ignored"]
+            if any(records.get(old) is not meta or new in records or new in ignores
+                   for old, new, meta in matches):
+                return False
+            if any(ignores.get(old) != str(root) or new in records or new in ignores
+                   for old, new in ignored):
+                return False
+            for old, new, meta in matches:
+                records[new] = records.pop(old)
+            for old, new in ignored:
+                ignores[new] = ignores.pop(old)
+            if matches or ignored:
+                self._schedule_flush()
+            return True
+
     def is_synced(self, path: str) -> bool:
         return path in self._data["synced"]
 

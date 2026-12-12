@@ -56,7 +56,7 @@ def _valid_credentials(header: str, password: str) -> bool:
 async def protect_requests(request: Request, call_next):
     password = request.app.state.api_password
     host = request.url.hostname or ""
-    if password is None:
+    if password is None and os.environ.get("CANON_ALLOW_PASSWORDLESS_NETWORK") != "1":
         peer = request.client.host if request.client else ""
         if not _loopback(peer) or (host != "localhost" and not _loopback(host)):
             return JSONResponse({"detail": "Local access only"}, status_code=403)

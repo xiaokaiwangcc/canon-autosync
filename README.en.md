@@ -120,7 +120,7 @@ Run `./fpk/build.sh` with `fnpack` available to build the frontend and package t
 - The package uses the fnOS Python 3.12 runtime and installs its Python dependencies from PyPI on first start.
 - Enter the camera IP and backup folder in the fnOS installer, which is in Simplified Chinese. Grant the app read and write access to the backup folder in fnOS app settings.
 - The app serves its bilingual interface on port `8315`. Configuration, sync state, and `app.log` live in the fnOS package data directory (`TRIM_PKGVAR`).
-- Sign in as `canon` using the generated password in `TRIM_PKGVAR/api-password`. If the app window does not show a login prompt, open `http://<NAS IP>:8315` directly in a browser.
+- Open the app from the fnOS desktop. Any device that can reach `http://<NAS IP>:8315` can also view backups and change settings without a password.
 
 ## API
 

@@ -628,3 +628,12 @@ tr:hover td { background: #f6f7f9; }
   .photo-del { opacity: 1; }
   .photo-card:hover { box-shadow: none; transform: none; }
 }
+
+.duplicate-results {
+  margin-bottom: 1rem;
+  max-height: 22rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.duplicate-results details { margin-top: .5rem; }
+.duplicate-results summary { cursor: pointer; }

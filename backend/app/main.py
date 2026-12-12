@@ -3,9 +3,11 @@ from datetime import datetime
 import asyncio
 import hashlib
 import io
+import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,13 +21,13 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .access import api_password, protect_requests
-from .backup import BackupTarget, media_path, run_io
-from .ccapi import CanonCamera, CameraUnreachable
+from .backup import BackupTarget, matches_legacy_backup, media_path, run_io
+from .ccapi import CanonCamera, CameraUnreachable, CapabilityUnsupported
 from .camera_tls import discover_fingerprint
 from .config import Config, DATA_DIR, load_config, save_config
 from .log import attach_uvicorn_to_file, setup_logging
 from .state import State
-from .sync import SyncEngine
+from .sync import IMAGE_EXTS, SyncEngine
 
 setup_logging()
 log = logging.getLogger("api")
@@ -67,7 +69,7 @@ async def save_state() -> None:
 def requested_id(path: str, target: BackupTarget) -> str:
     if path.startswith("/"):
         try:
-            return target.file_id(path)
+            return engine.current_id(target, path)
         except ValueError as error:
             raise HTTPException(400, "Invalid camera file path") from error
     return path
@@ -93,6 +95,100 @@ class CameraAddress(BaseModel):
         if not value.strip():
             raise ValueError("Camera address is required")
         return value.strip()
+
+
+class LegacyCameraAddress(CameraAddress):
+    preview_token: str | None = None
+    confirm_ignored: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/camera/link-backups")
+async def link_camera_backups(old: LegacyCameraAddress):
+    if engine.syncing:
+        raise HTTPException(409, "请先停止当前同步")
+    cfg = engine.config
+    cam = engine.camera()
+    try:
+        device = await cam.device_info()
+        serial = device.get("serialnumber")
+        if not isinstance(serial, str) or not serial.strip():
+            raise HTTPException(409, "未能读取机身序列号")
+        serial = serial.strip()
+        files = await cam.list_all_files()
+        versions = await engine.read_versions(cam, files)
+    except (CameraUnreachable, httpx.HTTPError, CapabilityUnsupported) as error:
+        raise HTTPException(503, "读取相机信息失败，请确认相机已连接") from error
+    if engine.config is not cfg or engine.syncing:
+        raise HTTPException(409, "相机设置或同步状态已改变，请重新预览")
+    engine.camera_info["device"] = device
+    target = engine.backup_target()
+    previous = BackupTarget(target.root, (old.camera_ip.casefold(), old.camera_port))
+
+    def find_matches():
+        if not target.root.is_dir():
+            raise HTTPException(503, "备份目录不可访问")
+        matches = []
+        ignored = []
+        review_ignored = {}
+        unverified = []
+        pending = 0
+        for path, version in versions.items():
+            # media_path is independent of CCAPI version; use one canonical href.
+            href = "/ccapi/ver100/contents/" + path.as_posix()
+            new = target.file_id(href, version)
+            if version and (state.is_synced(new) or state.is_ignored(new)):
+                continue
+            pending += 1
+            legacy = previous.file_id(href)
+            if not version:
+                if state.is_synced(legacy) or state.is_ignored(legacy):
+                    unverified.append(path.as_posix())
+                continue
+            stamped = previous.file_id(href, version)
+            meta = state.get_synced(stamped, target.root)
+            if meta:
+                try:
+                    dest = target.checked_path(Path(meta["dest"]))
+                    if dest.is_file() and dest.stat().st_size == version[0] == meta["size"]:
+                        matches.append((stamped, new, meta))
+                        continue
+                except (ValueError, OSError):
+                    pass
+            meta = state.get_synced(legacy, target.root)
+            if meta:
+                if matches_legacy_backup(target, meta, version):
+                    matches.append((legacy, new, meta))
+                else:
+                    unverified.append(path.as_posix())
+            elif state.is_ignored(stamped):
+                ignored.append((stamped, new))
+            elif state.is_ignored(legacy):
+                review_ignored[path.as_posix()] = (legacy, new)
+        return matches, ignored, review_ignored, sorted(unverified), pending
+
+    matches, ignored, review, unverified, pending = await run_io(find_matches)
+    if engine.config is not cfg or engine.syncing or engine.camera_info["device"] != device:
+        raise HTTPException(409, "相机或同步状态已改变，请重新预览")
+    signature = [
+        serial, str(target.root), previous.address, pending,
+        sorted((a, b, m["dest"], m["size"], m["synced_at"]) for a, b, m in matches),
+        sorted(ignored), sorted(review.items()), unverified,
+    ]
+    token = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+    if old.preview_token is not None:
+        selected = set(old.confirm_ignored)
+        if selected - review.keys() or old.preview_token != token:
+            raise HTTPException(409, "匹配记录已变化，请重新预览")
+        ignored.extend(review[path] for path in selected)
+        if not state.relink_backups(matches, ignored, target.root):
+            raise HTTPException(409, "匹配记录已变化，请重新预览")
+        await save_state()
+        engine.camera_files = files
+        engine.file_versions = versions
+        engine.recount_pending()
+    return {"serial": serial, "count": len(matches), "ignored": len(ignored),
+            "review_ignored": sorted(review), "unverified": unverified,
+            "remaining": pending - len(matches) - len(ignored), "token": token}
 
 
 @app.post("/api/camera/fingerprint")
@@ -198,7 +294,7 @@ async def delete_synced(path: str = Query(...)):
     """删除一条已备份记录及其 NAS 上的文件。仅允许删除 nas_path 内的文件，防目录穿越。"""
     if engine.syncing:
         raise HTTPException(409, "Wait for the current sync to finish before deleting backups")
-    target = BackupTarget.from_config(config)
+    target = engine.backup_target()
     file_id = requested_id(path, target)
     meta = state.get_synced(file_id, target.root)
     if meta is None:
@@ -230,13 +326,68 @@ async def delete_synced(path: str = Query(...)):
 @app.post("/api/files/restore")
 async def restore_ignored(path: str = Query(...)):
     """把文件移出忽略名单：待备份列表和自动同步会重新包含它。"""
-    target = BackupTarget.from_config(config)
+    target = engine.backup_target()
     file_id = requested_id(path, target)
     restored = file_id in state.snapshot_ignored(target.root) and state.unignore(file_id)
     if restored:
         await save_state()
     engine.recount_pending()
     return {"ok": restored}
+
+
+_duplicate_scan_lock = threading.Lock()
+
+
+@app.post("/api/files/duplicates")
+def find_duplicates():
+    if not _duplicate_scan_lock.acquire(blocking=False):
+        raise HTTPException(409, "A duplicate scan is already running")
+    try:
+        target = BackupTarget.from_config(config)
+        if not target.root.is_dir():
+            raise HTTPException(503, "Backup directory unavailable")
+        sizes = {}
+        seen = set()
+        skipped = 0
+        for _, meta in state.snapshot_synced(target.root):
+            try:
+                path = target.checked_path(Path(meta["dest"]))
+                if path in seen:
+                    continue
+                seen.add(path)
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode):
+                    skipped += 1
+                    continue
+                sizes.setdefault(info.st_size, []).append(path)
+            except (OSError, ValueError, RuntimeError):
+                skipped += 1
+
+        groups = []
+        for size, paths in sizes.items():
+            if len(paths) < 2:
+                continue
+            hashes = {}
+            for path in paths:
+                try:
+                    with path.open("rb") as source:
+                        initial = os.fstat(source.fileno())
+                        digest = hashlib.sha256()
+                        while block := source.read(1024 * 1024):
+                            digest.update(block)
+                        final = path.stat()
+                    if (initial.st_size != size or final.st_size != size
+                            or initial.st_mtime_ns != final.st_mtime_ns or not os.path.samestat(initial, final)):
+                        skipped += 1
+                        continue
+                    relative = path.relative_to(target.root.resolve()).as_posix()
+                    hashes.setdefault(digest.digest(), []).append(relative)
+                except (OSError, ValueError, RuntimeError):
+                    skipped += 1
+            groups.extend(sorted(files) for files in hashes.values() if len(files) > 1)
+        return {"groups": sorted(groups), "skipped": skipped}
+    finally:
+        _duplicate_scan_lock.release()
 
 
 @app.post("/api/files/cleanup-missing")
@@ -296,7 +447,7 @@ async def clear_ignored():
 def list_pending():
     items = [
         {"path": href, "ignored": ignored}
-        for href, _, ignored in engine.pending_files(BackupTarget.from_config(config), include_ignored=True)
+        for href, _, ignored in engine.pending_files(engine.backup_target(), include_ignored=True)
     ]
     # 被忽略（手动删除备份）的排在最后，不打扰正常待备份浏览
     items.sort(key=lambda x: x["ignored"])
@@ -360,7 +511,7 @@ THUMB_CACHE_MAX = 1000  # 磁盘缓存文件数上限，超出时按修改时间
 
 def _thumb_cache_file(path: str, size: int, mtime: int) -> Path:
     # key 含源文件 mtime：同名文件被覆盖（重新同步）后自动生成新缩略图
-    key = hashlib.sha1(f"{path}:{size}:{mtime}".encode()).hexdigest()
+    key = hashlib.sha1(f"oriented-v1:{path}:{size}:{mtime}".encode()).hexdigest()
     return THUMB_CACHE_DIR / f"{key}.jpg"
 
 
@@ -483,17 +634,18 @@ def preview(path: str | None = None, size: int | None = None, id: str | None = N
         if target.suffix.lower() in _VIDEO_EXTS:
             content = _video_thumb(target, size)
         else:
-            from PIL import Image
+            from PIL import Image, ImageOps
 
             # RAW 文件先提取内嵌 JPEG 再缩放，其余直接 Pillow 解码
             raw_jpeg = _raw_jpeg(target) if target.suffix.lower() in _RAW_EXTS else None
-            img = Image.open(io.BytesIO(raw_jpeg)) if raw_jpeg else Image.open(target)
-            img.thumbnail((size, size))
-            buf = io.BytesIO()
-            if img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-            img.save(buf, "JPEG", quality=80)
-            content = buf.getvalue()
+            with Image.open(io.BytesIO(raw_jpeg) if raw_jpeg else target) as img:
+                img.thumbnail((size, size))
+                oriented = ImageOps.exif_transpose(img)
+                if oriented.mode not in ("RGB", "L"):
+                    oriented = oriented.convert("RGB")
+                buf = io.BytesIO()
+                oriented.save(buf, "JPEG", quality=80)
+                content = buf.getvalue()
     except Exception:
         raise HTTPException(415, "该格式不支持缩略图")
     _write_thumb_cache(cache_file, content)

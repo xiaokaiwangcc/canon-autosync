@@ -546,6 +546,67 @@ function displayFingerprint(value) {
   return value.toUpperCase().match(/.{2}/g).join(':')
 }
 
+function LinkBackups() {
+  const { t } = useLanguage()
+  const [address, setAddress] = useState('')
+  const [port, setPort] = useState('8080')
+  const [preview, setPreview] = useState(null)
+  const [selected, setSelected] = useState([])
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function link() {
+    setBusy(true)
+    setMessage('')
+    try {
+      const result = await api.linkBackups({
+        camera_ip: address.trim(), camera_port: Number(port), preview_token: preview?.token, confirm_ignored: preview ? selected : [],
+      })
+      if (preview) {
+        setMessage(t('linkedRecords', result))
+        setPreview(null)
+      } else {
+        setSelected([])
+        setPreview(result)
+      }
+    } catch (err) {
+      setMessage(err.message)
+      setPreview(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <SectionCard icon={ICON_REFRESH} title={t('linkBackups')} subtitle={t('linkBackupsHint')}>
+      <div className="form-grid">
+        <label className="field">{t('oldCameraIp')}
+          <input value={address} disabled={busy} onChange={e => { setAddress(e.target.value); setPreview(null); setMessage('') }} />
+        </label>
+        <label className="field">{t('port')}
+          <input type="number" value={port} disabled={busy} onChange={e => { setPort(e.target.value); setPreview(null); setMessage('') }} />
+        </label>
+      </div>
+      {preview && <p role="status">{t('linkPreview', preview)}</p>}
+      {preview?.unverified.length > 0 && <details>
+        <summary>{t('unverifiedPhotos', { count: preview.unverified.length })}</summary>
+        <ul>{preview.unverified.map(path => <li key={path}>{path}</li>)}</ul>
+      </details>}
+      {preview?.review_ignored.length > 0 && <fieldset disabled={busy}>
+        <legend>{t('reviewOldIgnores')}</legend>
+        {preview.review_ignored.map(path => <label key={path} style={{ display: 'block' }}>
+          <input type="checkbox" checked={selected.includes(path)} onChange={e =>
+            setSelected(e.target.checked ? [...selected, path] : selected.filter(item => item !== path))} />
+          {path}
+        </label>)}
+      </fieldset>}
+      <button type="button" disabled={busy || !address.trim() || +port < 1 || +port > 65535 || (preview && !preview.count && !preview.ignored && !selected.length)} onClick={link}>
+        {t(busy ? 'loading' : preview ? 'confirmLink' : 'previewLink')}
+      </button>
+      {message && <p role="status">{message}</p>}
+    </SectionCard>
+  )
+}
+
 function ConfigForm({ version }) {
   const { language, setLanguage, t } = useLanguage()
   const [cfg, setCfg] = useState(null)
@@ -664,6 +725,7 @@ function ConfigForm({ version }) {
             </div>
           </SectionCard>
 
+          <LinkBackups />
           <SectionCard icon={ICON_INFO} title={t('about')} subtitle={t('aboutHint')}>
             <div className="field">
               <label htmlFor="interface-language">{t('language')}</label>
@@ -810,6 +872,20 @@ function FileList() {
   const [pendingFailed, setPendingFailed] = useState(false)
   const [preview, setPreview] = useState(null)
   const [error, setError] = useState(null)
+  const [scanning, setScanning] = useState(false)
+  const [duplicates, setDuplicates] = useState(null)
+  async function scanDuplicates() {
+    setScanning(true)
+    setDuplicates(null)
+    setError(null)
+    try {
+      setDuplicates(await api.findDuplicates())
+    } catch (err) {
+      setError({ key: 'duplicateScanFailed', detail: err.message })
+    } finally {
+      setScanning(false)
+    }
+  }
   const [opOpen, setOpOpen] = useState(false) // 操作下拉展开状态
   // 缩略图分批渲染，已备份列表耗尽当前页后再请求下一页。
   const [visible, setVisible] = useState(50)
@@ -983,6 +1059,11 @@ function FileList() {
               placeholder={t('search')}
             />
           </div>
+          {isSynced && (
+            <button className="op-btn" disabled={scanning} onClick={scanDuplicates}>
+              {t(scanning ? 'scanningDuplicates' : 'scanDuplicates')}
+            </button>
+          )}
           {hasOps && (
             <div className="op-menu">
               <button className="op-btn" onClick={() => setOpOpen((o) => !o)}>
@@ -1011,6 +1092,18 @@ function FileList() {
           </div>
         </div>
       </div>
+      {isSynced && duplicates && (
+        <section className="duplicate-results" aria-live="polite">
+          <strong>{t('duplicateCount', { count: duplicates.groups.length })}</strong>
+          {duplicates.skipped > 0 && <p>{t('duplicateSkipped', { count: duplicates.skipped })}</p>}
+          {duplicates.groups.map(paths => (
+            <details key={paths[0]}>
+              <summary>{paths[0]} (+{paths.length - 1})</summary>
+              <ul>{paths.map(path => <li key={path}>{path}</li>)}</ul>
+            </details>
+          ))}
+        </section>
+      )}
       {/* 只渲染当前 tab 的列表：display:none 不会阻止图片加载，双列表同时渲染会重复请求缩略图 */}
       {displayError && (
         <div className="error" style={{ margin: '0 0 10px' }}>
@@ -1051,7 +1144,7 @@ function FileList() {
                   <Thumb
                     src={isPending
                       ? `/api/thumb?path=${encodeURIComponent(x.path)}`
-                      : `/api/preview?id=${encodeURIComponent(x.id)}&size=480`}
+                      : `/api/preview?id=${encodeURIComponent(x.id)}&size=480&v=2`}
                     name={name}
                   />
                 )}
@@ -1088,7 +1181,7 @@ function FileList() {
                     {missing ? (
                       <div className="thumb thumb-empty thumb-image" title={t('missingFile')} />
                     ) : (
-                      <Thumb src={`/api/preview?id=${encodeURIComponent(f.id)}&size=160`} name={f.path.split('/').pop()} />
+                      <Thumb src={`/api/preview?id=${encodeURIComponent(f.id)}&size=160&v=2`} name={f.path.split('/').pop()} />
                     )}
                   </td>
                   <td>
