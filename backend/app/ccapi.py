@@ -372,7 +372,7 @@ class CanonCamera:
                     files.append(href)
                 else:
                     queue.append(href)
-        return sorted(files)
+        return sorted(files, reverse=True)
 
     async def _sample(self, href, size, client):
         """Discover size from the first range if kind=info is missing or incomplete."""
@@ -439,7 +439,7 @@ class CanonCamera:
         info = json.loads(data)
         return info if isinstance(info, dict) else {}
 
-    async def file_version(self, href: str, client) -> tuple[int, str, str] | HeadVersion | None:
+    async def file_metadata(self, href: str, client) -> tuple[int | None, str]:
         media_path(href)
         try:
             info = await self._file_info(href, client)
@@ -456,6 +456,13 @@ class CanonCamera:
             date = timestamp.isoformat()
         except (TypeError, ValueError, OverflowError):
             date = ""
+        return size, date
+
+    async def file_version(self, href: str, client) -> tuple[int, str, str] | HeadVersion | None:
+        size, date = await self.file_metadata(href, client)
+        return await self.sample_version(href, client, size, date)
+
+    async def sample_version(self, href, client, size, date):
         sample = await self._sample(href, size, client)
         if sample:
             size, digest, legacy = sample

@@ -2,9 +2,11 @@ import asyncio
 import hashlib
 import logging
 import time
+from collections import deque
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 import httpx
@@ -18,6 +20,9 @@ log = logging.getLogger("sync")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".cr3", ".cr2", ".heif", ".hif", ".mp4", ".mov"}
 VERIFY_ROUNDS = 20
+REVIEW_SECONDS = 2.0
+CHECK_BATCH = 16
+PRIORITY_BURST = 8
 INFO_REFRESH_INTERVAL = 60  # 电量/温度/卡状态刷新间隔（秒）
 
 
@@ -33,6 +38,10 @@ def _legacy_checksum(path, stamp):
 
 def _file_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class CardChanged(Exception):
+    """The in-flight listing can no longer be trusted."""
 
 
 class SyncEngine:
@@ -267,7 +276,10 @@ class SyncEngine:
         return None
 
     def invalidate_scan(self):
+        self._scan_epoch = object()
+        self._last_review = None
         self._scan_context = None
+        self._probe_seconds = 0.0
         self._observed_versions = {}
 
     def _card_context(self, target):
@@ -279,17 +291,14 @@ class SyncEngine:
         counters = tuple((card.get("spacesize"), card.get("contentsnumber")) for card in cards)
         return (target, identity), counters
 
-    def _reuse_versions(self, target, paths, context):
-        if self._scan_context is None or self._scan_context[0] != context[0]:
-            return {}
-        old = self.file_versions
-        if not old.keys() <= paths.keys():
-            return {}  # Removed paths, card format or replacement.
-        before, after = self._scan_context[1], context[1]
+    @staticmethod
+    def _consistent_growth(previous, current, added):
+        if previous is None or previous[0] != current[0]:
+            return False
+        before, after = previous[1], current[1]
         if before != after:
-            added = len(paths) - len(old)
             if not added:
-                return {}
+                return False
             # Appending photos cannot increase free space or reduce a slot's
             # file count. A count delta inconsistent with the new paths also
             # warrants a full check, even if every old filename is still there.
@@ -297,15 +306,28 @@ class SyncEngine:
                 growth = 0
                 for (free, count), (new_free, new_count) in zip(before, after):
                     if free != new_free and int(new_free) > int(free):
-                        return {}
+                        return False
                     delta = int(new_count) - int(count)
                     if delta < 0:
-                        return {}
+                        return False
                     growth += delta
                 if growth != added:
-                    return {}
+                    return False
             except (TypeError, ValueError, OverflowError):
-                return {}
+                return False
+        return True
+
+    def _probe_limit(self, count):
+        if self._probe_seconds <= 0:
+            return count
+        return min(count, max(1, int(REVIEW_SECONDS / self._probe_seconds)))
+
+    def _reuse_versions(self, target, paths, context, now):
+        old = self.file_versions
+        if not old.keys() <= paths.keys():
+            return {}  # Removed paths, card format or replacement.
+        if not self._consistent_growth(self._scan_context, context, len(paths) - len(old)):
+            return {}
         reusable = {}
         # Previous scans append freshly checked paths last. Keep that order so
         # new captures cannot starve older names at the end of the directory.
@@ -316,11 +338,18 @@ class SyncEngine:
             key = target.file_id(href, version)
             if self.state.is_synced(key) or self.state.is_ignored(key):
                 reusable[path] = version
+        # Coalesce rapid captures only when the counters also confirm growth.
+        # The deadline belongs to the last actual review, not the last shutter.
+        if (len(paths) > len(old) == len(reusable) and context[1] != self._scan_context[1]
+                and self._last_review is not None
+                and now - self._last_review < min(self.config.poll_interval, 30)):
+            return reusable
         # Round-robin verification covers a silent swap even when all names,
         # storage statistics and camera identity are indistinguishable.
         if reusable:
             count = (len(reusable) + VERIFY_ROUNDS - 1) // VERIFY_ROUNDS
-            for path in list(reusable)[:count]:
+            # Keep slow Wi-Fi polls short without ever stopping the rotation.
+            for path in list(reusable)[:self._probe_limit(count)]:
                 del reusable[path]
         return reusable
 
@@ -338,7 +367,23 @@ class SyncEngine:
             raise SyncStopped()
         self.scan.update(files=count, current=directory)
 
-    async def _scan_files(self, cam, target, files, automatic):
+    def _backup_index(self, target):
+        """Index once, so a small check batch never rescans the whole NAS history."""
+        records, exclusions = {}, {}
+        for key, meta in self.state.snapshot_synced(target.root):
+            try:
+                path = media_path(meta["href"])
+            except ValueError:
+                continue
+            records.setdefault(path, []).append((key, meta))
+        for entry in self.state.ignored_versions(target.root):
+            exclusions.setdefault(media_path(entry[1]), []).append(entry)
+        # Old exclusions can be opaque IDs without a recoverable path.
+        opaque = len(self.state.snapshot_ignored(target.root)) > sum(map(len, exclusions.values()))
+        return records, exclusions, opaque
+
+    @staticmethod
+    def _media_paths(files):
         paths = {}
         for href in files:
             if Path(href).suffix.lower() in IMAGE_EXTS:
@@ -346,34 +391,167 @@ class SyncEngine:
                     paths.setdefault(media_path(href), href)
                 except ValueError:
                     continue
-        context = self._card_context(target)
-        cached = self._reuse_versions(target, paths, context) if automatic else {}
-        self._scan_context = None  # Interrupted scans cannot authorize future reuse.
-        work = [href for path, href in paths.items() if path not in cached]
-        self.scan.update(files=len(files), total=len(work), cached=len(cached))
-        self.phase = "checking"
-        checked = await self.read_versions(cam, work, stoppable=True)
-        if cached and any(self._version_changed(self._observed_versions.get(p), v) for p, v in checked.items()):
-            # A reused name changed. Verify all remaining paths now.
-            self.scan.update(total=len(paths), cached=0)
-            checked.update(await self.read_versions(cam, [paths[p] for p in cached], stoppable=True))
-            cached = {}
-        if self._stop_requested:
-            raise SyncStopped()
-        # Matching can restore a dated record with a different sample format.
-        # Compare future probes with what the camera actually returned.
-        self._observed_versions = {p: self._observed_versions[p] for p in cached}
-        self._observed_versions.update(checked)
-        self.phase = "matching"
-        self.scan["current"] = None
-        return {**cached, **checked}, context
+        return paths
 
-    async def read_versions(self, cam, files, *, stoppable=False):
+    async def _scan_batches(self, cam, target, files, automatic, removed):
+        epoch = self._scan_epoch
+        context = self._card_context(target)
+        last_listing = time.monotonic()
+        paths = self._media_paths(files)
+        cached = self._reuse_versions(target, paths, context, last_listing) if automatic else {}
+        rotation_due = len(cached) < len(self.file_versions)
+        observed = self._observed_versions
+        self._scan_context = None  # Interrupted scans cannot authorize future reuse.
+        self.scan.update(files=len(files), total=len(paths) - len(cached), cached=len(cached))
+        records, exclusions, opaque = await run_io(self._backup_index, target)
+        sample_mode = next((v[2].partition(":")[0] for v in observed.values() if v), None)
+        # Separate queues allow new shots to jump ahead of unfinished history.
+        fresh, history = deque(), deque()
+        for path in sorted(paths, reverse=True):
+            if path not in cached:
+                queue = history if path in records or path in exclusions else fresh
+                queue.append(path)
+
+        # Keep the rotation order separate from the descending display order.
+        self.camera_files = files
+        self.file_versions = dict(cached)
+        self._observed_versions = {p: observed[p] for p in cached}
+        self.pending_count = 0
+        # Yield each new path immediately. Old paths share a connection per
+        # bounded batch; the caller drains each batch before checking the next.
+        burst = 0
+        reviewed = False
+        while fresh or history:
+            if epoch is not self._scan_epoch:
+                raise CardChanged()
+            if self._stop_requested:
+                raise SyncStopped()
+            self.active_backup = None
+            self.progress["current"] = None
+            if automatic and time.monotonic() - last_listing >= self.config.poll_interval:
+                # Do not interrupt a transfer or open a second CCAPI connection.
+                self.phase = "scanning"
+                latest = await cam.list_all_files(on_directory=self._directory_progress)
+                last_listing = time.monotonic()
+                current = self._media_paths(latest)
+                additions = sorted(current.keys() - paths.keys(), reverse=True)
+                await self._refresh_storage(cam, self.camera_info)
+                updated = self._card_context(target)
+                unexpected_removal = (paths.keys() - current.keys()) - removed
+                if (unexpected_removal or context[0] != updated[0]
+                        or (removed & current.keys())
+                        or (not removed and not self._consistent_growth(context, updated, len(additions)))):
+                    # Discard the old queue and let the automatic loop obtain a
+                    # fresh full listing instead of transferring stale paths.
+                    raise CardChanged()
+                context = updated
+                # Only add paths seen for the first time this round. Never
+                # requeue a failure or a file already removed after transfer.
+                paths.update(current)
+                self.camera_files = latest
+                self.scan.update(files=len(latest), total=self.scan["total"] + len(additions), current=None)
+                fresh.extendleft(reversed(additions))
+                if self._stop_requested:
+                    raise SyncStopped()
+            # Bound starvation if new shots keep arriving faster than Wi-Fi.
+            if fresh and (not history or burst < PRIORITY_BURST):
+                batch = [fresh.popleft()]
+                burst += 1
+            else:
+                burst = 0
+                limit = self._probe_limit(CHECK_BATCH) if automatic else CHECK_BATCH
+                if fresh:
+                    limit = 1
+                batch = [history.popleft() for _ in range(min(len(history), limit))]
+            reviewing = batch[0] in records or batch[0] in exclusions
+            self.phase = "reviewing" if reviewing else "checking"
+            # Only a genuinely unseen path can skip the pre-download samples.
+            # Use the camera's observed scheme so later checks produce the same ID.
+            local_probe = None
+            if (automatic and not reviewing and not opaque and not self.config.delete_after_sync
+                    and sample_mode in ("ranges", "head")):
+                href = paths[batch[0]]
+                self.scan["current"] = href
+                async with cam.client(timeout=cam.timeout) as client:
+                    size, date = await cam.file_metadata(href, client)
+                    version = None
+                    if size:
+                        local_probe = (size, date, sample_mode)
+                    else:
+                        # Missing size: keep the original remote size/identity checks.
+                        try:
+                            sample = await cam.sample_version(href, client, size, date)
+                            version = sample[:3] if sample else None
+                        except (CameraUnreachable, httpx.HTTPError):
+                            pass
+                versions = {batch[0]: version}
+                self.scan["done"] += 1
+            else:
+                started = perf_counter()
+                versions = await self.read_versions(cam, [paths[p] for p in batch], sync_batch=True)
+                elapsed = (perf_counter() - started) / len(versions)
+                self._probe_seconds = max(elapsed, self._probe_seconds * 0.8)
+                sample_mode = next((v[2].partition(":")[0] for v in versions.values() if v), sample_mode)
+            # A new version under an old name also gets immediate service.
+            # Return the untouched suffix to the front in its original order.
+            if len(versions) < len(batch):
+                history.extendleft(reversed(batch[len(versions):]))
+                batch = list(versions)
+            if self._stop_requested:
+                raise SyncStopped()
+            self.scan["current"] = None
+            if cached and any(self._version_changed(observed.get(p), v) for p, v in versions.items()):
+                # An old name changed: check every previously reused entry in this round.
+                remaining = sorted(cached, reverse=True)
+                for path in remaining:
+                    del self.file_versions[path]
+                    del self._observed_versions[path]
+                history.extend(remaining)
+                cached = {}
+                self.scan.update(total=len(paths), cached=0)
+            self._observed_versions.update(versions)
+            known, uncertain = set(), set()
+            if reviewing:
+                reviewed = True
+                self.phase = "matching"
+                known, matches, uncertain = await run_io(
+                    self._match_backups, target, versions,
+                    [record for p in batch for record in records.get(p, ())],
+                    [entry for p in batch for entry in exclusions.get(p, ())],
+                )
+                async with self.backup_lock:
+                    if self._stop_requested:
+                        raise SyncStopped()
+                    for old, new, meta, version in matches:
+                        self.state.upgrade_version(old, new, meta, version)
+            self.file_versions.update(versions)
+            transfers, deferred = [], []
+            for path in batch:
+                href = paths[path]
+                version = versions[path]
+                key = target.file_id(href, version)
+                if version and (self.state.is_synced(key) or self.state.is_ignored(key)):
+                    continue
+                if (version is None and path in known) or path in uncertain:
+                    deferred.append(href)
+                else:
+                    transfers.append((href, key, local_probe))
+            if epoch is not self._scan_epoch:
+                raise CardChanged()
+            yield transfers, deferred
+        if epoch is not self._scan_epoch:
+            raise CardChanged()
+        if reviewed and (rotation_due or not cached):
+            self._last_review = last_listing
+        self._scan_context = context
+
+    async def read_versions(self, cam, files, *, sync_batch=False):
+        """Sync yields on a potential transfer. Manual record linking needs the whole list."""
         versions = {}
         target = self.backup_target()
         async with cam.client(timeout=cam.timeout) as client:
             for href in files:
-                if stoppable and self._stop_requested:
+                if sync_batch and self._stop_requested:
                     raise SyncStopped()
                 if Path(href).suffix.lower() not in IMAGE_EXTS:
                     continue
@@ -382,7 +560,7 @@ class SyncEngine:
                 except ValueError:
                     continue
                 if path not in versions:
-                    if stoppable:
+                    if sync_batch:
                         self.scan["current"] = href
                     try:
                         version = await cam.file_version(href, client)
@@ -393,16 +571,20 @@ class SyncEngine:
                         versions[path] = version
                     except (CameraUnreachable, httpx.HTTPError):
                         versions[path] = None
-                    if stoppable:
+                    if sync_batch:
                         self.scan["done"] += 1
+                        if versions[path]:
+                            key = target.file_id(href, versions[path])
+                            if not self.state.is_synced(key) and not self.state.is_ignored(key):
+                                break  # Close the probe connection before a possible download.
         return versions
 
-    def _match_backups(self, target, versions):
+    def _match_backups(self, target, versions, records, exclusions):
         """Reconcile missing dates and pre-upgrade records before any original transfer."""
         known = set()
         uncertain = set()
         matches = []
-        for key, meta in self.state.snapshot_synced(target.root):
+        for key, meta in records:
             if self._stop_requested:
                 raise SyncStopped()
             href = meta["href"]
@@ -466,7 +648,7 @@ class SyncEngine:
                 except (OSError, ValueError, RuntimeError):
                     continue
             matches.append((key, new_id, meta, version))
-        for key, href, previous in self.state.ignored_versions(target.root):
+        for key, href, previous in exclusions:
             if target.file_id(href, previous) != key:
                 continue
             path = media_path(href)
@@ -500,78 +682,67 @@ class SyncEngine:
             target = self.backup_target()
             cam = self.camera()
             files = await cam.list_all_files(on_directory=self._directory_progress)
-            versions, context = await self._scan_files(cam, target, files, automatic)
-            known, matches, uncertain = await run_io(self._match_backups, target, versions)
-            async with self.backup_lock:
-                if self._stop_requested:
-                    raise SyncStopped()
-                for old, new, meta, version in matches:
-                    self.state.upgrade_version(old, new, meta, version)
-            self.file_versions = versions
-            self.camera_files = files
-            pending = self.pending_files(target)
-            self.pending_count = len(pending)
+            removed = set()
             failed: list[tuple[str, str]] = []
-            transfers = []
-            for href, file_id, _ in pending:
-                path = media_path(href)
-                if (versions.get(path) is None and path in known) or path in uncertain:
-                    failed.append((href, "无法核对相机文件"))
-                else:
-                    transfers.append((href, file_id))
-            unverified = len(failed)
-            self.phase = "transferring" if transfers else "saving"
-            self.progress["total"] = len(transfers)
-            if pending:
-                log.info("开始同步：待备份 %d 个文件", len(pending))
-            deleted = 0
-            delete_failed = 0
-            for cam_path, file_id in transfers:
-                if self._stop_requested:
-                    log.info("同步已手动停止（已完成 %d/%d）", self.progress["done"], len(transfers))
-                    return {"stopped": True}
-                try:
-                    self.active_backup = None
-                    self.progress["current"] = cam_path
-                    path = media_path(cam_path)
-                    version = self.file_versions.get(path)
-                    dest, size, file_id = await self._download(cam, target, cam_path, file_id, version)
-                    if dest is None:
-                        self.progress["total"] -= 1
-                        self.pending_count = max(0, self.pending_count - 1)
-                        continue
-                    log.info("已备份 %s → %s（%.1f MB）", cam_path, dest, size / 1024 / 1024)
-                    if self.pending_count > 0:
-                        self.pending_count -= 1
-                    self.progress["done"] += 1
-                    if config.delete_after_sync and not self._stop_requested:
-                        try:
-                            await self.state.flush(force=True)
-                            # A card can be replaced while the file or state is being
-                            # written. Never delete by a stale path alone.
-                            if not self._stop_requested:
-                                async with cam.client(timeout=cam.timeout) as client:
-                                    fresh = await cam.file_version(cam_path, client)
-                                if not fresh or not version or fresh[:3] != version:
-                                    raise ValueError("无法确认卡上仍是刚备份的原件，已保留")
-                            if not self._stop_requested:
-                                await cam.delete(cam_path)
-                                deleted += 1
-                        except Exception as e:
-                            delete_failed += 1
-                            log.warning("已备份但删除卡上文件失败：%s（%s）", cam_path, e)
-                            self.camera_warning = (
-                                f"已备份但删除卡上文件失败：{cam_path}（{e}）",
-                                f"Backup complete, but the camera could not delete {cam_path} ({e}).",
-                            )
-                except SyncStopped:
-                    raise
-                except (CameraUnreachable, httpx.HTTPError, OSError, ValueError) as e:
-                    # 一张文件失败不应阻塞整批；未标记为 synced，下一轮会继续重试。
-                    failed.append((cam_path, str(e)))
-                    log.warning("备份失败，跳过后继续：%s（%s）", cam_path, e)
+            deleted = delete_failed = unverified = 0
+            async for transfers, deferred in self._scan_batches(cam, target, files, automatic, removed):
+                self.pending_count += len(deferred) + len(transfers)
+                unverified += len(deferred)
+                failed.extend((href, "无法核对相机文件") for href in deferred)
+                if not transfers:
+                    continue
+                self.phase = "transferring"
+                self.progress["total"] += len(transfers)
+                for cam_path, file_id, local_probe in transfers:
+                    if self._stop_requested:
+                        raise SyncStopped()
+                    try:
+                        self.active_backup = None
+                        self.progress["current"] = cam_path
+                        path = media_path(cam_path)
+                        version = self.file_versions.get(path)
+                        dest, size, file_id = await self._download(
+                            cam, target, cam_path, file_id, version, local_probe
+                        )
+                        if dest is None:
+                            self.progress["total"] -= 1
+                            self.pending_count = max(0, self.pending_count - 1)
+                            continue
+                        log.info("已备份 %s → %s（%.1f MB）", cam_path, dest, size / 1024 / 1024)
+                        if self.pending_count > 0:
+                            self.pending_count -= 1
+                        self.progress["done"] += 1
+                        if config.delete_after_sync and not self._stop_requested:
+                            try:
+                                await self.state.flush(force=True)
+                                # A card can be replaced while the file or state is being
+                                # written. Never delete by a stale path alone.
+                                if not self._stop_requested:
+                                    async with cam.client(timeout=cam.timeout) as client:
+                                        fresh = await cam.file_version(cam_path, client)
+                                    if not fresh or not version or fresh[:3] != version:
+                                        raise ValueError("无法确认卡上仍是刚备份的原件，已保留")
+                                if not self._stop_requested:
+                                    await cam.delete(cam_path)
+                                    removed.add(path)
+                                    deleted += 1
+                            except Exception as e:
+                                delete_failed += 1
+                                log.warning("已备份但删除卡上文件失败：%s（%s）", cam_path, e)
+                                self.camera_warning = (
+                                    f"已备份但删除卡上文件失败：{cam_path}（{e}）",
+                                    f"Backup complete, but the camera could not delete {cam_path} ({e}).",
+                                )
+                    except SyncStopped:
+                        raise
+                    except (CameraUnreachable, httpx.HTTPError, OSError, ValueError) as e:
+                        # 一张文件失败不应阻塞整批；未标记为 synced，下一轮会继续重试。
+                        failed.append((cam_path, str(e)))
+                        log.warning("备份失败，跳过后继续：%s（%s）", cam_path, e)
+            if self._stop_requested:
+                raise SyncStopped()
+            self.recount_pending()
             self.phase = "saving"
-            self._scan_context = None if delete_failed else context
             self.state.set_last_sync()
             if unverified:
                 self.state.set_error(
@@ -590,9 +761,14 @@ class SyncEngine:
             if delete_failed:
                 self.phase = "incomplete"
                 result["delete_failed"] = delete_failed
-            if pending:
+            if self.progress["total"] or failed:
                 log.info("同步完成：%s", result)
             return result
+        except CardChanged:
+            self._config_changed.set()
+            log.info("存储卡信息已变化，丢弃旧队列并重新扫描")
+            self.state.set_error("存储卡信息已变化，将重新扫描", "Storage changed. Scanning the card again.")
+            return {"skipped": True, "reason": "card_changed"}
         except SyncStopped:
             log.info("同步已手动停止（已完成 %d/%d）", self.progress["done"], self.progress["total"])
             return {"stopped": True}
@@ -627,7 +803,7 @@ class SyncEngine:
                 else:
                     self.phase = "complete"
 
-    async def _download(self, cam: CanonCamera, target: BackupTarget, href: str, file_id: str, version) -> tuple[Path | None, int, str]:
+    async def _download(self, cam: CanonCamera, target: BackupTarget, href: str, file_id: str, version, local_probe=None) -> tuple[Path | None, int, str]:
         dest = target.root / media_path(href)
         await run_io(target.prepare_directory, dest)
         temp = dest.with_name(f".canon-autosync-{uuid4().hex}.part")
@@ -639,7 +815,20 @@ class SyncEngine:
             )
             if self._stop_requested:
                 raise SyncStopped()
-            if version is None:
+            if local_probe:
+                expected, date, mode = local_probe
+                if size != expected:
+                    raise ValueError("相机文件大小已变化，将在下次同步时重新核对")
+                digest = await run_io(local_sample, temp, size, mode)
+                if not digest:
+                    raise ValueError("无法核对下载的文件")
+                version = (size, date, mode + ":" + digest)
+                file_id = target.file_id(href, version)
+                path = media_path(href)
+                self.file_versions[path] = self._observed_versions[path] = version
+                if self.state.is_synced(file_id) or self.state.is_ignored(file_id):
+                    return None, size, file_id
+            elif version is None:
                 def content_id():
                     digest = hashlib.sha256()
                     with temp.open("rb") as source:
@@ -717,6 +906,7 @@ class SyncEngine:
                     return False
                 except CameraUnreachable:
                     self.camera_online = False
+                    self.invalidate_scan()
                     return False
                 except httpx.HTTPError as e:
                     # 相机忙碌等场景 polling 可能返回 4xx：记录后降级，下一轮循环重试
@@ -789,7 +979,10 @@ class SyncEngine:
             except ValueError:
                 log.warning("跳过无效的相机文件路径：%r", href)
                 continue
-            verified = self.file_versions.get(media_path(href)) is not None
+            path = media_path(href)
+            if path not in self.file_versions and (self.syncing or self.phase in ("stopped", "incomplete")):
+                continue  # Not checked yet; do not mislabel old files as pending.
+            verified = self.file_versions.get(path) is not None
             ignored = verified and self.state.is_ignored(file_id)
             if (not verified or not self.state.is_synced(file_id)) and (include_ignored or not ignored):
                 pending.setdefault(file_id, (href, file_id, ignored))

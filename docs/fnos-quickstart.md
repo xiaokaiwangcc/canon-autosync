@@ -1,6 +1,6 @@
 # 把佳能相机的照片和视频自动备份到飞牛 fnOS
 
-Canon AutoSync 从相机的 Camera Control API（CCAPI）读取照片和视频，按相机目录结构备份到 NAS。教程使用 v1.2.7 的 fnOS 安装包。该版本在 fnOS 上的实机结果待补充，可以先参考已有的 EOS R7 历史记录。 [下载 v1.2.7 FPK](https://github.com/xiaokaiwangcc/canon-autosync/releases/download/v1.2.7/canon-autosync.fpk) · [EOS R7 实测记录](ccapi-compatibility.md#实机兼容记录)
+Canon AutoSync 从相机的 Camera Control API（CCAPI）读取照片和视频，按相机目录结构备份到 NAS。教程使用 v1.2.8 的 fnOS 安装包。该版本在 fnOS 上的实机结果待补充，可以先参考已有的 EOS R7 历史记录。 [下载 v1.2.8 FPK](https://github.com/xiaokaiwangcc/canon-autosync/releases/download/v1.2.8/canon-autosync.fpk) · [EOS R7 实测记录](ccapi-compatibility.md#实机兼容记录)
 
 ## 1. 确认 NAS 能访问相机的 CCAPI
 
@@ -17,7 +17,7 @@ curl -fsS --max-time 10 'http://192.168.1.50:8080/ccapi'
 ## 2. 安装 FPK 并授权备份目录
 
 1. 用管理员账号打开飞牛 **文件管理**，创建用于备份的文件夹。右键该文件夹，选择 **详细信息 → 复制原始路径**，得到以 `/` 开头的 NAS 路径。
-2. 打开飞牛 **应用中心 → 手动安装**，上传 [v1.2.7 的 canon-autosync.fpk](https://github.com/xiaokaiwangcc/canon-autosync/releases/download/v1.2.7/canon-autosync.fpk)。在「备份设置」向导中填写相机 IP 和上一步复制的目录。安装向导写入默认相机端口 `8080`，相机使用其他端口时可在设置中调整。
+2. 打开飞牛 **应用中心 → 手动安装**，上传 [v1.2.8 的 canon-autosync.fpk](https://github.com/xiaokaiwangcc/canon-autosync/releases/download/v1.2.8/canon-autosync.fpk)。在「备份设置」向导中填写相机 IP 和上一步复制的目录。安装向导写入默认相机端口 `8080`，相机使用其他端口时可在设置中调整。
 3. 在飞牛 **设置 → 应用设置 → 佳能备份** 中打开 **访问权限** 或 **授权目录**，添加刚才的备份目录并授予读写权限。首次启动会使用飞牛的 Python 3.12 运行时安装依赖，请让 NAS 能访问 Python 包源。 [安装向导](../fpk/canon-autosync/wizard/install) · [依赖安装脚本](../fpk/canon-autosync/cmd/setup_env)
 
 ## 3. 打开「佳能备份」
