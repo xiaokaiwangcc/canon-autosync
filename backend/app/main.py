@@ -104,7 +104,7 @@ class LegacyCameraAddress(CameraAddress):
 
 @app.post("/api/camera/link-backups")
 async def link_camera_backups(old: LegacyCameraAddress):
-    if engine.syncing:
+    if engine.syncing or engine.cleaning_duplicates:
         raise HTTPException(409, "请先停止当前同步")
     cfg = engine.config
     cam = engine.camera()
@@ -118,7 +118,7 @@ async def link_camera_backups(old: LegacyCameraAddress):
         versions = await engine.read_versions(cam, files)
     except (CameraUnreachable, httpx.HTTPError, CapabilityUnsupported) as error:
         raise HTTPException(503, "读取相机信息失败，请确认相机已连接") from error
-    if engine.config is not cfg or engine.syncing:
+    if engine.config is not cfg or engine.syncing or engine.cleaning_duplicates:
         raise HTTPException(409, "相机设置或同步状态已改变，请重新预览")
     engine.camera_info["device"] = device
     target = engine.backup_target()
@@ -167,7 +167,7 @@ async def link_camera_backups(old: LegacyCameraAddress):
         return matches, ignored, review_ignored, sorted(unverified), pending
 
     matches, ignored, review, unverified, pending = await run_io(find_matches)
-    if engine.config is not cfg or engine.syncing or engine.camera_info["device"] != device:
+    if engine.config is not cfg or engine.syncing or engine.cleaning_duplicates or engine.camera_info["device"] != device:
         raise HTTPException(409, "相机或同步状态已改变，请重新预览")
     signature = [
         serial, str(target.root), previous.address, pending,
@@ -180,7 +180,7 @@ async def link_camera_backups(old: LegacyCameraAddress):
         if selected - review.keys() or old.preview_token != token:
             raise HTTPException(409, "匹配记录已变化，请重新预览")
         ignored.extend(review[path] for path in selected)
-        if not state.relink_backups(matches, ignored, target.root):
+        if engine.backup_lock.locked() or not state.relink_backups(matches, ignored, target.root):
             raise HTTPException(409, "匹配记录已变化，请重新预览")
         await save_state()
         engine.camera_files = files
@@ -193,7 +193,7 @@ async def link_camera_backups(old: LegacyCameraAddress):
 
 @app.post("/api/camera/fingerprint")
 async def camera_fingerprint(cfg: CameraAddress):
-    if engine.syncing:
+    if engine.syncing or engine.cleaning_duplicates:
         raise HTTPException(409, "Wait for the current sync to finish before pairing")
     try:
         return {"fingerprint": await discover_fingerprint(cfg.camera_ip, cfg.camera_port)}
@@ -204,7 +204,7 @@ async def camera_fingerprint(cfg: CameraAddress):
 @app.post("/api/config")
 async def update_config(cfg: Config):
     global config
-    if engine.syncing:
+    if engine.syncing or engine.cleaning_duplicates or engine.backup_lock.locked():
         raise HTTPException(409, "Wait for the current sync to finish before changing settings")
     if cfg.camera_protocol == "https" and not cfg.camera_fingerprint:
         raise HTTPException(422, "Confirm the camera certificate before saving")
@@ -234,6 +234,10 @@ async def reconnect_camera():
     return {"ok": ok, "camera_online": ok}
 
 
+def _file_stamp(info):
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
+
+
 @app.get("/api/files")
 def list_synced(
     offset: int = Query(0, ge=0),
@@ -256,6 +260,9 @@ def list_synced(
     # RuntimeError（dictionary changed size during iteration）导致接口 500
     target = BackupTarget.from_config(config)
     items = state.snapshot_synced(target.root)
+    destinations = {}
+    for key, meta in items:
+        destinations.setdefault(meta.get("dest"), []).append(key)
     unfiltered_total = len(items)
     query = q.strip().lower()
     if query:
@@ -278,46 +285,86 @@ def list_synced(
     result = []
     for file_id, meta in page:
         dest = meta.get("dest")
+        exists, stamp = None, None
+        if nas_ok and dest:
+            try:
+                info = Path(dest).stat()
+                exists = stat.S_ISREG(info.st_mode)
+                stamp = _file_stamp(info)
+            except FileNotFoundError:
+                exists = False
+            except OSError:
+                pass  # An inaccessible file is not necessarily missing.
         result.append({
             "id": file_id,
+            "stamp": stamp,
             "path": meta["href"],
             "dest": dest,
+            "linked_ids": sorted(destinations[dest]),
             "size": meta["size"],
             "synced_at": meta["synced_at"],
-            "exists": (bool(dest) and Path(dest).is_file()) if nas_ok else None,
+            "exists": exists,
         })
     return {"total": total, "unfiltered_total": unfiltered_total, "items": result, "next_cursor": next_cursor}
 
 
 @app.delete("/api/files")
-async def delete_synced(path: str = Query(...)):
+async def delete_synced(
+    path: str = Query(...), linked: list[str] | None = Query(None),
+    record_only: bool = False, stamp: str | None = None,
+):
+    async with engine.backup_lock:
+        return await _delete_synced(path, linked, record_only, stamp)
+
+
+async def _delete_synced(path: str, linked: list[str] | None, record_only: bool, stamp: str | None):
     """删除一条已备份记录及其 NAS 上的文件。仅允许删除 nas_path 内的文件，防目录穿越。"""
-    if engine.syncing:
-        raise HTTPException(409, "Wait for the current sync to finish before deleting backups")
+    if engine.cleaning_duplicates:
+        raise HTTPException(409, "backup_busy")
     target = engine.backup_target()
     file_id = requested_id(path, target)
     meta = state.get_synced(file_id, target.root)
     if meta is None:
         raise HTTPException(404, "记录不存在")
     dest = meta.get("dest")
+    if dest and dest == engine.active_backup:
+        raise HTTPException(409, "backup_busy")
+    ids = [file_id]
+    if linked and dest and not record_only:
+        ids = sorted(key for key, item in state.snapshot_synced(target.root) if item.get("dest") == dest)
+        if sorted(linked) != ids:
+            raise HTTPException(409, "backup_changed")
     deleted_file = False
     if dest:
         def _delete_file():
             if not target.root.is_dir():
                 raise HTTPException(503, "备份目录不可访问，请检查 NAS 挂载状态")
             target.checked_path(Path(dest))
-            # Remove the directory entry itself even if it is a symlink.
-            if not state.destination_claimed(dest, file_id):
-                Path(dest).unlink(missing_ok=True)
-                return True
-            return False
+            path = Path(dest)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if stamp:
+                    raise HTTPException(409, "backup_changed")
+                return False
+            if record_only or (stamp and stamp != _file_stamp(info)):
+                raise HTTPException(409, "backup_changed")
+            if state.destination_claimed(dest, set(ids)):
+                if linked:
+                    raise HTTPException(409, "backup_changed")
+                return False
+            path.unlink()
+            return True
 
         try:
             deleted_file = await run_io(_delete_file)
+        except PermissionError as error:
+            raise HTTPException(403, "backup_permission") from error
         except (OSError, ValueError) as error:
             raise HTTPException(409, "Could not delete the backup file") from error
-    state.ignore(file_id, target.root)  # 相机上的原文件不再被自动同步传回
-    state.remove_synced(file_id)
+    for key in ids:
+        state.ignore(key, target.root)
+        state.remove_synced(key)
     await save_state()
     engine.recount_pending()
     return {"ok": True, "deleted_file": deleted_file}
@@ -328,6 +375,8 @@ async def restore_ignored(path: str = Query(...)):
     """把文件移出忽略名单：待备份列表和自动同步会重新包含它。"""
     target = engine.backup_target()
     file_id = requested_id(path, target)
+    if engine.cleaning_duplicates:
+        raise HTTPException(409, "backup_busy")
     restored = file_id in state.snapshot_ignored(target.root) and state.unignore(file_id)
     if restored:
         await save_state()
@@ -336,6 +385,28 @@ async def restore_ignored(path: str = Query(...)):
 
 
 _duplicate_scan_lock = threading.Lock()
+
+
+def _backup_file(target, meta):
+    path = Path(meta["dest"])
+    if path.is_symlink() or target.root.resolve() / path.relative_to(target.root) != target.checked_path(path):
+        raise ValueError("Untrusted backup path")
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Not a regular file")
+    return path, info
+
+
+def _verified_digest(path, initial):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while block := source.read(1024 * 1024):
+            digest.update(block)
+        final = path.stat()
+        if (initial.st_size != final.st_size or initial.st_mtime_ns != final.st_mtime_ns
+                or not os.path.samestat(initial, final) or not os.path.samestat(initial, os.fstat(source.fileno()))):
+            raise ValueError("File changed")
+    return digest.hexdigest()
 
 
 @app.post("/api/files/duplicates")
@@ -349,45 +420,102 @@ def find_duplicates():
         sizes = {}
         seen = set()
         skipped = 0
-        for _, meta in state.snapshot_synced(target.root):
+        for key, meta in state.snapshot_synced(target.root):
             try:
-                path = target.checked_path(Path(meta["dest"]))
+                path, info = _backup_file(target, meta)
                 if path in seen:
                     continue
                 seen.add(path)
-                info = path.stat()
-                if not stat.S_ISREG(info.st_mode):
-                    skipped += 1
-                    continue
-                sizes.setdefault(info.st_size, []).append(path)
+                sizes.setdefault(info.st_size, []).append((key, path, info, meta))
             except (OSError, ValueError, RuntimeError):
                 skipped += 1
 
-        groups = []
-        for size, paths in sizes.items():
-            if len(paths) < 2:
+        results = []
+        for size, candidates in sizes.items():
+            if len(candidates) < 2:
                 continue
             hashes = {}
-            for path in paths:
+            for key, path, info, meta in candidates:
                 try:
-                    with path.open("rb") as source:
-                        initial = os.fstat(source.fileno())
-                        digest = hashlib.sha256()
-                        while block := source.read(1024 * 1024):
-                            digest.update(block)
-                        final = path.stat()
-                    if (initial.st_size != size or final.st_size != size
-                            or initial.st_mtime_ns != final.st_mtime_ns or not os.path.samestat(initial, final)):
-                        skipped += 1
-                        continue
-                    relative = path.relative_to(target.root.resolve()).as_posix()
-                    hashes.setdefault(digest.digest(), []).append(relative)
+                    digest = _verified_digest(path, info)
+                    hashes.setdefault(digest, []).append({
+                        "id": key, "path": path.relative_to(target.root).as_posix(),
+                        "synced_at": meta["synced_at"],
+                    })
                 except (OSError, ValueError, RuntimeError):
                     skipped += 1
-            groups.extend(sorted(files) for files in hashes.values() if len(files) > 1)
-        return {"groups": sorted(groups), "skipped": skipped}
+            for digest, files in hashes.items():
+                if len(files) < 2:
+                    continue
+                files.sort(key=lambda f: (
+                    bool(re.search(r"~[0-9a-f]{12}(-[0-9]+)?[.]", f["path"])),
+                    f["synced_at"], f["path"],
+                ))
+                results.append({"digest": digest, "size": size, "files": files})
+        results.sort(key=lambda group: group["files"][0]["path"])
+        groups = [sorted(f["path"] for f in group["files"]) for group in results]
+        return {"groups": sorted(groups), "results": results, "skipped": skipped}
     finally:
         _duplicate_scan_lock.release()
+
+
+class DuplicateSelection(BaseModel):
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    keep: str
+    remove: list[str] = Field(min_length=1)
+
+
+def _remove_duplicates(target, selections):
+    records = dict(state.snapshot_synced(target.root))
+    by_path = {}
+    for key, meta in records.items():
+        by_path.setdefault(Path(meta["dest"]), []).append(key)
+    removed = []
+    skipped = 0
+    keepers = {Path(records[item.keep]["dest"]) for item in selections if item.keep in records}
+    for item in selections:
+        try:
+            keep, original = _backup_file(target, records[item.keep])
+            if _verified_digest(keep, original) != item.digest:
+                raise ValueError("Keeper changed")
+        except (KeyError, OSError, ValueError, RuntimeError):
+            skipped += len(item.remove)
+            continue
+        for key in item.remove:
+            try:
+                path, info = _backup_file(target, records[key])
+                if (path in keepers or os.path.samestat(original, info)
+                        or state.destination_claimed(str(path), set(by_path[path]))
+                        or _verified_digest(path, info) != item.digest):
+                    raise ValueError("Copy changed")
+                current = keep.stat()
+                if (not os.path.samestat(original, current) or original.st_mtime_ns != current.st_mtime_ns
+                        or original.st_size != current.st_size or keep.is_symlink()):
+                    raise ValueError("Keeper changed")
+                path.unlink()
+                for record in by_path[path]:
+                    state.ignore(record, target.root)
+                    state.remove_synced(record)
+                removed.append(key)
+            except (KeyError, OSError, ValueError, RuntimeError):
+                skipped += 1
+    return {"removed": removed, "skipped": skipped}
+
+
+@app.post("/api/files/duplicates/remove")
+async def remove_duplicates(selections: list[DuplicateSelection]):
+    if engine.syncing or engine.backup_lock.locked() or not _duplicate_scan_lock.acquire(blocking=False):
+        raise HTTPException(409, "Wait for sync and duplicate scans to finish")
+    engine.cleaning_duplicates = True
+    try:
+        return await run_io(_remove_duplicates, BackupTarget.from_config(config), selections)
+    finally:
+        try:
+            engine.recount_pending()
+            await save_state()
+        finally:
+            engine.cleaning_duplicates = False
+            _duplicate_scan_lock.release()
 
 
 @app.post("/api/files/cleanup-missing")
@@ -395,7 +523,7 @@ async def cleanup_missing():
     """批量清理已从备份目录删除的同步记录：仅移除 dest 已不存在的记录，
     存在的文件不受影响；与单个删除一致，相机上的原文件加入忽略名单不再自动传回。
     """
-    if engine.syncing:
+    if engine.syncing or engine.cleaning_duplicates:
         raise HTTPException(409, "Wait for the current sync to finish before cleaning up backups")
     # NAS 掉线/未挂载时 is_file 全为 False，会误清全部记录并加入忽略名单，先检查根目录可达
     target = BackupTarget.from_config(config)
@@ -413,7 +541,7 @@ async def cleanup_missing():
     # 网络挂载盘上逐条 stat 是同步网络 IO，放线程池执行避免阻塞事件循环
     removed = 0
     missing = await run_io(_scan_missing)
-    if engine.syncing:
+    if engine.syncing or engine.cleaning_duplicates:
         raise HTTPException(409, "Wait for the current sync to finish before cleaning up backups")
     for file_id, meta in missing:
         if state.get_synced(file_id, target.root) is meta:
@@ -432,6 +560,8 @@ async def clear_ignored():
     """批量清除手动删除备份留下的忽略记录（等于批量恢复备份）：
     相机上仍存在的原文件会重新进入待备份列表并自动同步。
     """
+    if engine.cleaning_duplicates:
+        raise HTTPException(409, "backup_busy")
     cleared = 0
     for path in state.snapshot_ignored(BackupTarget.from_config(config).root):
         if state.unignore(path):

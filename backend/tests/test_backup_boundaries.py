@@ -236,6 +236,44 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(last.json()["deleted_file"])
             self.assertFalse(dest.exists())
 
+    async def test_stale_delete_and_record_only_never_unlink_replacement(self):
+        await self.sync_response(httpx.Response(200, content=b"photo"))
+        dest = self.target.root / media_path(PHOTO)
+        async with self.app_client() as client:
+            file = (await client.get("/api/files")).json()["items"][0]
+            dest.unlink()
+            missing = (await client.get("/api/files")).json()["items"][0]
+            self.assertFalse(missing["exists"])
+            dest.write_bytes(b"replacement")
+            for params in ({"record_only": True}, {"stamp": file["stamp"]}):
+                response = await client.delete("/api/files", params={"path": file["id"], **params})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(dest.read_bytes(), b"replacement")
+                self.assertTrue(self.state.is_synced(file["id"]))
+            dest.unlink()
+            response = await client.delete("/api/files", params={"path": file["id"], "record_only": True})
+            self.assertFalse(response.json()["deleted_file"])
+            self.assertTrue(self.state.is_ignored(file["id"]))
+
+    async def test_delete_shared_backup_while_scanning_requires_current_links(self):
+        await self.sync_response(httpx.Response(200, content=b"photo"))
+        self.config.camera_ip = "192.0.2.7"
+        await self.sync_response(httpx.Response(200, content=b"photo"))
+        dest = self.target.root / media_path(PHOTO)
+        async with self.app_client() as client:
+            file = (await client.get("/api/files")).json()["items"][0]
+            self.assertEqual(len(file["linked_ids"]), 2)
+            self.engine.syncing = True
+            stale = await client.delete("/api/files", params={"path": file["id"], "linked": [file["id"]]})
+            self.assertEqual(stale.status_code, 409)
+            self.assertTrue(dest.is_file())
+            result = await client.delete("/api/files", params={"path": file["id"], "linked": file["linked_ids"]})
+            self.assertTrue(result.json()["deleted_file"])
+            self.assertFalse(dest.exists())
+            self.assertEqual((await client.get("/api/files")).json()["total"], 0)
+            self.assertTrue(all(self.state.is_ignored(key) for key in file["linked_ids"]))
+            self.camera.delete.assert_not_awaited()
+
     async def test_interrupted_download_preserves_existing_file(self):
         existing = self.target.root / media_path(PHOTO)
         existing.parent.mkdir(parents=True)
@@ -533,9 +571,41 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         async with self.app_client() as client:
             response = await client.post("/api/files/duplicates")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {
-            "groups": [["sd/DCIM/IMG_a.JPG", "sd/DCIM/IMG_b.JPG"]], "skipped": 0,
-        })
+        self.assertEqual(response.json()["groups"], [["sd/DCIM/IMG_a.JPG", "sd/DCIM/IMG_b.JPG"]])
+        group = response.json()["results"][0]
+        first, second = group["files"]
+        original = self.target.root / first["path"]
+        copy = self.target.root / second["path"]
+        url = "/api/files/duplicates/remove"
+        plan = {"keep": first["id"], "remove": [second["id"]], "digest": group["digest"]}
+        async with self.app_client() as client:
+            self.engine.syncing = True
+            self.assertEqual((await client.post(url, json=[plan])).status_code, 409)
+            self.engine.syncing = False
+            for path in (original, copy):
+                path.write_bytes(b"diff")
+                self.assertEqual((await client.post(url, json=[plan])).json()["skipped"], 1)
+                self.assertTrue(copy.exists())
+                path.write_bytes(b"same")
+            other = "a" * 64
+            self.state.mark_synced(other, 4, copy, href=PHOTO, root=self.target.root.parent)
+            self.assertEqual((await client.post(url, json=[plan])).json()["skipped"], 1)
+            params = {"path": second["id"], "linked": [second["id"]]}
+            self.assertEqual((await client.delete("/api/files", params=params)).status_code, 409)
+            self.assertTrue(copy.exists())
+            self.state.remove_synced(other)
+            reverse = {**plan, "keep": second["id"], "remove": [first["id"]]}
+            self.assertEqual((await client.post(url, json=[plan, reverse])).json()["removed"], [])
+            self.assertEqual((await client.post(url, json=[plan])).json()["removed"], [second["id"]])
+            self.assertEqual((await client.post(url, json=[plan])).json()["removed"], [])
+            self.assertEqual((await client.post("/api/files/duplicates")).json()["results"], [])
+        self.assertEqual(original.read_bytes(), b"same")
+        self.assertFalse(copy.exists())
+        persisted = State(self.config)
+        self.assertTrue(persisted.is_ignored(second["id"]))
+        self.assertTrue(persisted.is_synced(first["id"]))
+        self.assertFalse(persisted.is_synced(second["id"]))
+        self.camera.delete.assert_not_awaited()
 
     async def test_fpk_accepts_network_requests_without_password(self):
         (self.workspace / "api-password").write_text("old-password", encoding="utf-8")

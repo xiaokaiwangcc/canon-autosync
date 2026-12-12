@@ -210,10 +210,10 @@ class State:
             meta = self._data["synced"].get(file_id)
             return meta if meta and meta["root"] == str(root) else None
 
-    def destination_claimed(self, dest: str, file_id: str) -> bool:
+    def destination_claimed(self, dest: str, excluding: set[str]) -> bool:
         with self._lock:
             return any(
-                key != file_id and meta["dest"] == dest for key, meta in self._data["synced"].items()
+                key not in excluding and meta["dest"] == dest for key, meta in self._data["synced"].items()
             )
 
     def snapshot_ignored(self, root: Path) -> list:

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useLayoutEffect, useEffect, useState, useCallback, useRef } from 'react'
 import { useBackedUpFiles } from './useBackedUpFiles'
 import { api } from './api'
 import { useLanguage } from './language'
@@ -834,7 +834,7 @@ const IconTrash = () => (
   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" /><line x1="10" y1="11" x2="10" y2="17" /><line x1="14" y1="11" x2="14" y2="17" /></svg>
 )
 
-function Thumb({ src, name }) {
+function Thumb({ src, name, gridWidth }) {
   const { t } = useLanguage()
   const [attempt, setAttempt] = useState(0)
   const [failed, setFailed] = useState(false)
@@ -860,10 +860,197 @@ function Thumb({ src, name }) {
       />
     )
   }
-  return <img key={attempt} className="thumb" src={src} alt={name} loading="lazy" onError={handleError} />
+  const sizes = gridWidth ? Math.ceil(Math.max(gridWidth, Math.min(gridWidth * 1.25, window.innerHeight * 0.78))) : 0
+  const candidates = gridWidth && src.startsWith('/api/preview?')
+    ? [480, 960, 1600].map(size => src.replace('size=480', 'size=' + size) + ' ' + size + 'w').join(', ')
+    : undefined
+  return (
+    <img key={attempt} className="thumb" src={src} alt={name} loading="lazy"
+      srcSet={candidates} sizes={candidates ? sizes + 'px' : undefined}
+      onLoad={({ currentTarget: image }) => {
+        image.classList.toggle('portrait', image.naturalHeight > image.naturalWidth)
+      }}
+      onError={handleError} />
+  )
+}
+
+function DuplicateDialog({ scan, close, reload }) {
+  const { t } = useLanguage()
+  const dialog = useRef(null)
+  const [groups, setGroups] = useState(scan.results)
+  const suggested = groups.flatMap(group => group.files.slice(1).map(file => file.id))
+  const [selected, setSelected] = useState(() => new Set(suggested))
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [failure, setFailure] = useState('')
+  useEffect(() => {
+    const node = dialog.current
+    node.showModal()
+    return () => node.close()
+  }, [])
+
+  const plans = []
+  let bytes = 0
+  for (const { digest, files, size } of groups) {
+    const remove = files.filter(file => selected.has(file.id)).map(file => file.id)
+    if (!remove.length) continue
+    const keep = files.find(file => !selected.has(file.id))
+    plans.push({ digest, keep: keep.id, remove })
+    bytes += size * remove.length
+  }
+
+  function toggle(files, id) {
+    const next = new Set(selected)
+    if (next.has(id)) next.delete(id)
+    else {
+      next.add(id)
+      if (files.every(file => next.has(file.id))) {
+        next.delete(files.find(file => file.id !== id).id)
+      }
+    }
+    setSelected(next)
+  }
+
+  async function removeCopies() {
+    if (!window.confirm(t('confirmCopies', { count: selected.size, size: fmtSize(bytes) }))) return
+    setBusy(true)
+    setFailure('')
+    setNotice('')
+    try {
+      const result = await api.removeDuplicates(plans)
+      const removed = new Set(result.removed)
+      setGroups(groups.map(group => ({
+        ...group, files: group.files.filter(file => !removed.has(file.id)),
+      })).filter(group => group.files.length > 1))
+      setSelected(new Set())
+      setNotice(t('copiesRemoved', { count: removed.size }))
+      if (result.skipped) setFailure(t('copiesSkipped', { count: result.skipped }))
+    } catch (error) {
+      setFailure(t(error.status === 409 ? 'copiesBusy' : 'copiesFailed'))
+    } finally {
+      reload()
+      setBusy(false)
+    }
+  }
+
+  return (
+    <dialog ref={dialog} className="dupes" aria-labelledby="dupes-title"
+      onCancel={event => { event.preventDefault(); if (!busy) close() }}>
+      <div className="dupes-head">
+        <div>
+          <h2 id="dupes-title">{t('dupesTitle')}</h2>
+          <p>{t('duplicateCount', { count: groups.length })}</p>
+        </div>
+        <button className="ghost" disabled={busy} onClick={close}>{t('closeDuplicates')}</button>
+      </div>
+      {notice && <p className="dupes-note" role="status">{notice}</p>}
+      {failure && <p className="dupes-note warn" role="alert">{failure}</p>}
+      {scan.skipped > 0 && <p className="dupes-note warn">{t('duplicateSkipped', { count: scan.skipped })}</p>}
+      {groups.length > 0 && <>
+        <div className="dupes-tools">
+          <span>{t('dupesHint')}</span>
+          <button className="ghost" disabled={busy} onClick={() => setSelected(new Set(selected.size ? [] : suggested))}>
+            {t(selected.size ? 'clearCopies' : 'selectCopies')}
+          </button>
+        </div>
+        <div className="dupes-list">
+          {groups.map(({ digest, size, files }) => (
+            <div className="dupes-group" key={digest}>
+              <Thumb src={'/api/preview?size=160&v=2&id=' + files[0].id} name={files[0].path} />
+              <div>{files.map(file => {
+                const split = file.path.lastIndexOf('/') + 1
+                const checked = selected.has(file.id)
+                return (
+                  <label key={file.id} className="dupes-row">
+                    <span>
+                      <strong>{file.path.slice(split)}</strong>
+                      <small>{file.path.slice(0, split)} · {fmtSize(size)} <time>{fmtTime(file.synced_at)}</time></small>
+                    </span>
+                    <b className={checked ? 'remove' : ''}>{t(checked ? 'removeCopy' : 'keepCopy')}</b>
+                    <input type="checkbox" checked={checked} disabled={busy} onChange={() => toggle(files, file.id)} />
+                  </label>
+                )
+              })}</div>
+            </div>
+          ))}
+        </div>
+        <div className="dupes-foot">
+          <span>{t('estimatedSpace')} <strong>{fmtSize(bytes)}</strong></span>
+          <button disabled={!selected.size || busy} onClick={removeCopies}>
+            <IconTrash /> {busy ? t('removingCopies') : t('deleteCopies', { count: selected.size })}
+          </button>
+        </div>
+      </>}
+    </dialog>
+  )
+}
+
+function useThumbnailZoom() {
+  const container = useRef(null)
+  const anchor = useRef(null)
+  const [width, setWidth] = useState(0)
+  const [preferred, setPreferred] = useState(() => {
+    try {
+      const value = Number(localStorage.getItem('canon.thumbnailWidth'))
+      if (value >= 110 && value <= 10000) return value
+    } catch { /* Storage is optional in embedded windows. */ }
+    return null
+  })
+
+  useLayoutEffect(() => {
+    const node = container.current
+    const resize = () => setWidth(node.clientWidth)
+    resize()
+    const observer = new ResizeObserver(resize)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+
+  // Include the 14px grid gap when converting a preferred width to a column count.
+  const maxColumns = Math.max(1, Math.floor((width + 14) / 124))
+  const defaultWidth = width < 560 ? 170 : 260
+  const columns = Math.max(1, Math.min(maxColumns, Math.round((width + 14) / ((preferred ?? defaultWidth) + 14))))
+  const resizeGrid = useCallback((count, card) => {
+    const next = Math.max(1, Math.min(maxColumns, count))
+    if (next === columns) return
+    if (card) anchor.current = { card, top: card.getBoundingClientRect().top }
+    const value = (width + 14) / next - 14
+    setPreferred(value)
+    try { localStorage.setItem('canon.thumbnailWidth', String(value)) } catch { /* Session only. */ }
+  }, [columns, maxColumns, width])
+
+  useLayoutEffect(() => {
+    if (!anchor.current) return
+    const { card, top } = anchor.current
+    anchor.current = null
+    if (card.isConnected) window.scrollBy(0, card.getBoundingClientRect().top - top)
+  }, [columns])
+
+  const wheel = useRef({ delta: 0, time: 0 })
+  useEffect(() => {
+    const node = container.current
+    function zoom(event) {
+      const grid = event.target.closest('.photo-grid')
+      if (!event.target.closest('.thumb-zoom') && !(grid && (event.ctrlKey || event.metaKey))) return
+      if (!event.deltaY) return
+      event.preventDefault()
+      const state = wheel.current
+      if (event.timeStamp - state.time > 200 || state.delta * event.deltaY < 0) state.delta = 0
+      state.time = event.timeStamp
+      state.delta += event.deltaY * (event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? 100 : 1)
+      if (Math.abs(state.delta) < 40) return
+      resizeGrid(columns + Math.sign(state.delta), event.target.closest('.photo-card'))
+      state.delta = 0
+    }
+    node.addEventListener('wheel', zoom, { passive: false })
+    return () => node.removeEventListener('wheel', zoom)
+  }, [columns, resizeGrid])
+
+  return { container, columns, maxColumns, resizeGrid, gridWidth: (width + 14) / columns - 14 }
 }
 
 function FileList() {
+  const { container, columns, maxColumns, resizeGrid, gridWidth } = useThumbnailZoom()
   const { t } = useLanguage()
   const [tab, setTab] = useState('synced')
   const [view, setView] = useState('grid')
@@ -954,20 +1141,34 @@ function FileList() {
     }
   }, [])
 
+  const [deleteNotice, setDeleteNotice] = useState(null)
+  useEffect(() => {
+    if (!deleteNotice || deleteNotice.busy) return
+    const timer = setTimeout(() => setDeleteNotice(null), 6000)
+    return () => clearTimeout(timer)
+  }, [deleteNotice])
+
   const deleteFile = async (e, file, missing = false) => {
     e.stopPropagation()
-    const name = file.path.split('/').pop()
-    // 文件已不在备份目录：仅移除记录（后端同时加入忽略名单，相机上的原文件不再自动回传）
-    const confirmMsg = missing
-      ? t('confirmRemoveRecord', { name })
-      : t('confirmDeleteBackup', { name })
-    if (!window.confirm(confirmMsg)) return
+    if (deleteNotice?.busy) return
+    const name = file.dest?.split(/[\\/]/).pop() || file.path.split('/').pop()
+    const count = file.linked_ids?.length ?? 1
+    const prompt = missing ? 'confirmRemoveRecord' : count > 1 ? 'confirmSharedDelete' : 'confirmDeleteBackup'
+    if (!window.confirm(t(prompt, { name, count }))) return
+    setDeleteNotice({ key: 'deletingBackup', name, busy: true })
     try {
-      await api.deleteFile(file.id)
+      const result = await api.deleteFile(file.id, missing ? [] : file.linked_ids, missing, file.stamp)
+      const key = missing ? 'recordRemoved' : result.deleted_file ? 'backupDeleted' : 'sharedBackupKept'
+      setDeleteNotice({ key, name })
       setError(null)
       backups.reload()
-    } catch {
-      setError({ key: 'deleteFailed' })
+    } catch (err) {
+      const reasons = {
+        backup_busy: 'deleteBusy', backup_permission: 'deletePermission', backup_changed: 'deleteChanged',
+      }
+      const key = reasons[err.message] || (err.status === 404 ? 'deleteChanged' : 'deleteFailed')
+      setDeleteNotice({ key, name, failed: true, reason: err.message })
+      backups.reload()
     }
   }
 
@@ -1038,7 +1239,12 @@ function FileList() {
   }, [tab, view, shown.length, moreLoaded, moreAvailable, loadingMore, nextPageFailed, loadMore])
 
   return (
-    <div>
+    <div ref={container}>
+      {deleteNotice && (
+        <div className={`delete-notice${deleteNotice.failed ? ' failed' : ''}`} role="status">
+          {t(deleteNotice.key, deleteNotice)}
+        </div>
+      )}
       <div className="tabs-row">
         <div className="seg-tabs">
           <button className={tab === 'synced' ? 'active' : ''} onClick={() => setTab('synced')}>
@@ -1086,6 +1292,17 @@ function FileList() {
               )}
             </div>
           )}
+          {view === 'grid' && maxColumns > 1 && (
+            <div className="thumb-zoom" title={t('thumbnailZoomHint')}>
+              <button type="button" aria-label={t('smallerThumbs')} disabled={columns === maxColumns}
+                onClick={() => resizeGrid(columns + 1)}>−</button>
+              <input type="range" min="1" max={maxColumns} value={maxColumns + 1 - columns}
+                aria-label={t('thumbnailSize')} aria-valuetext={t('gridColumns', { count: columns })}
+                onChange={event => resizeGrid(maxColumns + 1 - Number(event.target.value))} />
+              <button type="button" aria-label={t('largerThumbs')} disabled={columns === 1}
+                onClick={() => resizeGrid(columns - 1)}>+</button>
+            </div>
+          )}
           <div className="view-toggle">
             <button className={view === 'grid' ? 'active' : 'ghost'} onClick={() => setView('grid')} title={t('gridView')}><IconGrid /></button>
             <button className={view === 'list' ? 'active' : 'ghost'} onClick={() => setView('list')} title={t('listView')}><IconList /></button>
@@ -1093,16 +1310,7 @@ function FileList() {
         </div>
       </div>
       {isSynced && duplicates && (
-        <section className="duplicate-results" aria-live="polite">
-          <strong>{t('duplicateCount', { count: duplicates.groups.length })}</strong>
-          {duplicates.skipped > 0 && <p>{t('duplicateSkipped', { count: duplicates.skipped })}</p>}
-          {duplicates.groups.map(paths => (
-            <details key={paths[0]}>
-              <summary>{paths[0]} (+{paths.length - 1})</summary>
-              <ul>{paths.map(path => <li key={path}>{path}</li>)}</ul>
-            </details>
-          ))}
-        </section>
+        <DuplicateDialog scan={duplicates} close={() => setDuplicates(null)} reload={backups.reload} />
       )}
       {/* 只渲染当前 tab 的列表：display:none 不会阻止图片加载，双列表同时渲染会重复请求缩略图 */}
       {displayError && (
@@ -1113,7 +1321,7 @@ function FileList() {
       {!loaded ? (
         <div className="muted" style={{ padding: '18px 0', textAlign: 'center' }}>{t('loading')}</div>
       ) : view === 'grid' ? (
-        <div className="photo-grid">
+        <div className="photo-grid" style={{ '--columns': columns }}>
           {shown.map((x, i) => {
             const isPending = tab === 'pending'
             const name = x.path.split('/').pop()
@@ -1142,6 +1350,7 @@ function FileList() {
                   <div className="thumb thumb-empty thumb-image" title={t('missingFile')} />
                 ) : (
                   <Thumb
+                    gridWidth={gridWidth}
                     src={isPending
                       ? `/api/thumb?path=${encodeURIComponent(x.path)}`
                       : `/api/preview?id=${encodeURIComponent(x.id)}&size=480&v=2`}
