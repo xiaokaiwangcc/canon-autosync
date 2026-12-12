@@ -128,6 +128,17 @@ def unindexed_backups(target, paths, claimed):
             continue  # prepare_directory rejects escapes before download.
 
 
+def _compatible_modified_times(first, second):
+    """Only tolerate a change of representation, not a new modification date."""
+    a, b = datetime.fromisoformat(first), datetime.fromisoformat(second)
+    if (a.tzinfo is None) == (b.tzinfo is None):
+        return a == b
+    # Some responses omit the UTC offset. Require a plausible zone shift
+    # plus matching capture data in the verified sample (checked by caller).
+    delta = abs((a.replace(tzinfo=None) - b.replace(tzinfo=None)).total_seconds())
+    return delta <= 14 * 3600 and delta % 900 == 0
+
+
 def verified_local_copy(target, meta, version):
     """Compare actual NAS bytes, never infer a match from a path or timestamp."""
     dest = Path(meta["dest"])
@@ -142,17 +153,26 @@ def verified_local_copy(target, meta, version):
     if mode not in ("head", "ranges") and not (mode == "prefix" and size <= SAMPLE_BYTES):
         return False
     previous = meta.get("file_version")
+    previous_date = None
     if isinstance(previous, (list, tuple)):
-        if previous[1] and date and previous[1] != date:
-            return False
+        previous_date = previous[1]
         if previous[2].startswith(mode + ":") and previous[2] != sample:
             return False
     if local_sample(dest, size, mode) != digest:
         return False
-    if date and not (isinstance(previous, (list, tuple)) and previous[1]):
-        taken = _original_time(dest)
-        if taken and taken != datetime.fromisoformat(date).strftime("%Y:%m:%d %H:%M:%S"):
+    # CCAPI reports modification time, while EXIF describes exposure time.
+    # If clocks differ, require proof in the bytes actually sampled on camera.
+    covered = min(size, PREFIX_BYTES) if mode == "head" else sample_offsets(size)[0][1]
+    if date and date != previous_date and covered < size:
+        if previous_date and not _compatible_modified_times(previous_date, date):
             return False
+        taken = _original_time(dest)
+        if previous_date or (taken and taken != datetime.fromisoformat(date).strftime("%Y:%m:%d %H:%M:%S")):
+            if not isinstance(taken, str) or not re.fullmatch(r"\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}", taken, re.ASCII):
+                return False
+            with dest.open("rb") as original:
+                if taken.encode("ascii") not in original.read(covered):
+                    return False
     after = dest.stat()
     if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns or after.st_size != size:
         raise OSError("Backup changed during verification")

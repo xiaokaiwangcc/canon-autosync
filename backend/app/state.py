@@ -35,7 +35,17 @@ class State:
         if "version" not in self._data:
             self._migrate_legacy(BackupTarget.from_config(config))
         self._data.setdefault("ignored_versions", {})
-        self._synced_counts = Counter(meta["root"] for meta in self._data["synced"].values())
+        self._destinations = Counter((m["root"], m["dest"]) for m in self._data["synced"].values())
+        self._synced_counts = Counter(root for root, _ in self._destinations)
+
+    def _count_destination(self, root, dest, change):
+        key = (root, dest)
+        if not self._destinations[key]:
+            self._synced_counts[root] += 1
+        self._destinations[key] += change
+        if not self._destinations[key]:
+            del self._destinations[key]
+            self._synced_counts[root] -= 1
 
     def _migrate_legacy(self, target: BackupTarget) -> None:
         """Legacy state belonged to the configured camera and backup directory."""
@@ -154,7 +164,8 @@ class State:
             if old is not None and records.get(old) is not meta:
                 return False
             if old is None or preserve:
-                self._synced_counts[meta["root"]] += 1
+                self._count_destination(meta["root"], meta["dest"], 1)
+                meta = {**meta, "linked_only": True}
             else:
                 records.pop(old)
             records[new] = {**meta, "file_version": version, "source": source}
@@ -192,14 +203,16 @@ class State:
         with self._lock:
             meta = self._data["synced"].pop(path, None)
             if meta is not None:
-                self._synced_counts[meta["root"]] -= 1
+                self._count_destination(meta["root"], meta["dest"], -1)
                 self._schedule_flush()
             return meta
 
     def mark_synced(self, file_id: str, size: int, dest: Path, *, href: str, root: Path, version=None, source=None):
         with self._lock:
-            if file_id not in self._data["synced"]:
-                self._synced_counts[str(root)] += 1
+            previous = self._data["synced"].get(file_id)
+            if previous:
+                self._count_destination(previous["root"], previous["dest"], -1)
+            self._count_destination(str(root), str(dest), 1)
             self._data["synced"][file_id] = {
                 "size": size,
                 "file_version": version,

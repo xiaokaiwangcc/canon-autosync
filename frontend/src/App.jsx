@@ -447,6 +447,8 @@ function SyncProgress({ status, onSync, onStop }) {
         </>
       )}
       {current && <div className="current-path">{current}</div>}
+      {phase === 'transferring' && progress.current && progress.reason &&
+        <div className="muted">{t(`reason_${progress.reason}`)}</div>}
       <div className="muted sync-footer">
         {t('backupFolder')} <span className="mono">{status.nas_path}</span>
         {status.auto_sync && <><span className="foot-dot on" style={{ marginLeft: 10 }} />{modeText}</>}
@@ -469,7 +471,7 @@ function RecentTransfers() {
   const [items, setItems] = useState([])
   useEffect(() => {
     // 过滤掉文件已从备份目录删除的记录，只展示仍可查看的最近传输
-    const load = () => api.files(0, 6).then((f) => setItems(f.items.filter((x) => x.exists !== false))).catch(() => {})
+    const load = () => api.files(0, 6, { transfersOnly: true }).then((f) => setItems(f.items.filter((x) => x.exists !== false))).catch(() => {})
     load()
     const t = setInterval(load, 5000)
     return () => clearInterval(t)
@@ -488,7 +490,7 @@ function RecentTransfers() {
             <span className="recent-meta">{(f.synced_at || '').replace('T', ' ').slice(11)}</span>
           </div>
         ))}
-        {items.length === 0 && <div className="muted" style={{ padding: '14px 0' }}>{t('noTransfers')}</div>}
+        {items.length === 0 && <div className="muted" style={{ padding: '14px 0' }}>{t('noRecentTransfers')}</div>}
       </div>
     </div>
   )
@@ -1294,7 +1296,7 @@ function FileList() {
     if (!window.confirm(t(prompt, { name, count }))) return
     setDeleteNotice({ key: 'deletingBackup', name, busy: true })
     try {
-      const result = await api.deleteFile(file.id, missing ? [] : file.linked_ids, missing, file.stamp)
+      const result = await api.deleteFile(file.id, file.linked_ids, missing, file.stamp)
       const key = missing ? 'recordRemoved' : result.deleted_file ? 'backupDeleted' : 'sharedBackupKept'
       setDeleteNotice({ key, name })
       setError(null)

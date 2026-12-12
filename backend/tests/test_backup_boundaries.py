@@ -473,6 +473,112 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json(), {"ok": True})
             self.assertFalse((await client.get("/api/pending")).json()[0]["ignored"])
 
+    async def test_reinstall_exposure_time_differs_from_file_modification_time(self):
+        from PIL import Image
+
+        dest = self.target.root / media_path(PHOTO)
+        dest.parent.mkdir(parents=True)
+        exif = Image.Exif()
+        exif[36867] = "2026:09:06 12:00:01"
+        Image.new("RGB", (3200, 2400)).save(dest, exif=exif)
+        size = dest.stat().st_size
+        self.assertGreater(size, 65536)
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        self.camera.download = AsyncMock(side_effect=AssertionError("Identical original"))
+        for date, mode in [("2026-09-06T12:00:02", "head"), ("2026-09-06T04:00:02+00:00", "ranges")]:
+            self.camera.file_version.return_value = (size, date, mode + ":" + local_sample(dest, size, mode))
+            result = await self.engine.sync_once(automatic=True)
+            self.assertEqual((result["failed"], result["downloaded"]), (0, 0))
+            self.assertEqual(self.engine.scan["linked"], 1)
+        self.camera.download.assert_not_awaited()
+        async with self.app_client() as client:
+            self.assertEqual((await client.get("/api/files")).json()["total"], 1)
+            self.assertEqual((await client.get("/api/files?transfers_only=true")).json()["total"], 0)
+        # Same path, size and timestamps, but the sampled content has changed.
+        replacement = bytearray(dest.read_bytes())
+        replacement[size // 2] ^= 1
+        temp = self.workspace / "replacement.JPG"
+        temp.write_bytes(replacement)
+        self.camera.file_version.return_value = (size, date, "ranges:" + local_sample(temp, size, "ranges"))
+        async def download(href, path, **kwargs):
+            self.assertEqual(self.engine.progress["reason"], "verification_mismatch")
+            return path.write_bytes(replacement)
+        self.camera.download.side_effect = download
+        self.assertEqual((await self.engine.sync_once(automatic=True))["downloaded"], 1)
+        self.camera.download.assert_awaited_once()
+        self.assertNotEqual(dest.read_bytes(), replacement)
+        self.assertEqual(self.engine.status()["synced_count"], 2)
+
+    async def test_http_reinstall_and_card_swap_count_actual_original_requests(self):
+        from PIL import Image
+
+        dest = self.target.root / media_path(PHOTO)
+        dest.parent.mkdir(parents=True)
+        exif = Image.Exif()
+        exif[36867] = "2026:09:06 12:00:01"
+        Image.new("RGB", (3200, 2400)).save(dest, exif=exif)
+        old = dest.read_bytes()
+        payload = bytearray(old)
+        date = "2026-09-06T12:00:02"
+        originals, samples = [], []
+        def serve(request):
+            if request.url.params.get("kind") == "info":
+                return httpx.Response(200, json={"filesize": len(payload), "lastmodifieddate": date})
+            if "range" not in request.headers:
+                originals.append(bytes(payload))
+                return httpx.Response(200, content=bytes(payload))
+            start, end = map(int, request.headers["range"][6:].split("-"))
+            samples.append(end - start + 1)
+            return httpx.Response(206, content=bytes(payload[start:end + 1]),
+                                  headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"})
+        del self.camera.file_version
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        self.camera.client = lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(serve), **kw)
+        moved = self.config.model_copy(update={"camera_ip": "192.0.2.10"})
+        self.engine.apply_config(moved)
+        self.assertEqual((await self.engine.sync_once(automatic=True))["failed"], 0)
+        self.assertEqual(self.engine.scan["linked"], 1)
+        self.assertEqual(sum(samples), 12288)
+        self.assertEqual(originals, [])
+        self.engine = SyncEngine(moved, State(moved))
+        self.engine.camera = lambda: self.camera
+        self.assertEqual((await self.engine.sync_once(automatic=True))["failed"], 0)
+        self.assertEqual(originals, [])
+        # Same exposure time and identical samples, but a new file time and
+        # different bytes between the samples must not be silently merged.
+        payload[20000] ^= 1
+        date = "2026-10-12T12:00:02"
+        self.engine._handle_card_event({"storagechanged": True})
+        self.assertEqual((await self.engine.sync_once(automatic=True))["failed"], 0)
+        self.assertEqual(originals, [bytes(payload)])
+        self.assertEqual((await self.engine.sync_once())["downloaded"], 0)
+        self.assertEqual(len(originals), 1)
+        self.assertEqual(dest.read_bytes(), old)
+        self.assertEqual(self.engine.status()["synced_count"], 2)
+
+    async def test_shared_destination_is_one_row_across_pages_and_restart(self):
+        dest = self.target.root / media_path(PHOTO)
+        dest.parent.mkdir(parents=True)
+        for n, path in enumerate((dest, dest, dest.with_name("IMG_0001~123456abcdef.JPG"))):
+            path.write_bytes(b"photo")
+            key = self.target.file_id(PHOTO, str(n))
+            self.state.mark_synced(key, 5, path, href=PHOTO, root=self.target.root)
+        await self.state.flush(force=True)
+        self.assertEqual(State(self.config).synced_count(self.target.root), 2)
+        async with self.app_client() as client:
+            page = (await client.get("/api/files", params={"limit": 1, "q": "0001"})).json()
+            self.assertEqual((page["total"], page["unfiltered_total"]), (2, 2))
+            last = (await client.get("/api/files", params={"limit": 1, "cursor": page["next_cursor"]})).json()
+            rows = page["items"] + last["items"]
+            self.assertIsNone(last["next_cursor"])
+            self.assertEqual(len({r["dest"] for r in rows}), 2)
+            self.assertEqual(sorted(len(r["linked_ids"]) for r in rows), [1, 2])
+        self.state.remove_synced(self.target.file_id(PHOTO, "0"))
+        self.assertEqual(self.engine.status()["synced_count"], 2)
+        self.state.remove_synced(self.target.file_id(PHOTO, "1"))
+        self.assertEqual(self.engine.status()["synced_count"], 1)
+        await self.state.flush(force=True)
+
     async def test_fpk_changed_address_links_opaque_and_versioned_records_without_download(self):
         old = BackupTarget(self.target.root, ("192.0.2.53", 8080))
         version = (5, "", "ranges:" + hashlib.sha256(b"photo").hexdigest())
