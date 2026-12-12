@@ -34,6 +34,13 @@ const TEMP_META = {
   error: { label: 'overheating', color: '#dc2626' },
 }
 
+const phaseLabels = {
+  scanning: 'readingCard', checking: 'checkingFiles', matching: 'matchingRecords',
+  transferring: 'transferringFiles', saving: 'savingRecords', complete: 'syncComplete',
+  stopped: 'syncStopped', incomplete: 'syncIncomplete',
+}
+const scanningCard = phase => ['scanning', 'checking', 'matching'].includes(phase)
+
 function StatusBadge({ status }) {
   const { t } = useLanguage()
   const { camera_online, sync_mode, event_listening, syncing } = status
@@ -41,7 +48,7 @@ function StatusBadge({ status }) {
   let cls = 'offline'
   if (camera_online) {
     if (syncing) {
-      text = t('syncing')
+      text = t(phaseLabels[status.phase] || 'syncing')
       cls = 'syncing'
     } else if (sync_mode === 'event') {
       text = event_listening ? t('connectedListening') : t('connected')
@@ -351,8 +358,8 @@ function Stats({ status }) {
   const { t } = useLanguage()
   const items = [
     { icon: ICON_FILE_CHECK, label: t('backedUp'), value: status.synced_count, cls: 'green' },
-    { icon: ICON_HOURGLASS, label: t('pendingBackup'), value: status.pending_count, cls: 'amber' },
-    { icon: ICON_FILES, label: t('cameraFileCount'), value: status.camera_file_count, cls: 'blue' },
+    { icon: ICON_HOURGLASS, label: t('pendingBackup'), value: scanningCard(status.phase) ? '—' : status.pending_count, cls: 'amber' },
+    { icon: ICON_FILES, label: t('cameraFileCount'), value: status.camera_file_count ?? '—', cls: 'blue' },
     { icon: ICON_CLOCK, label: t('lastSync'), value: fmtTime(status.last_sync), cls: 'gray', small: true },
   ]
   return (
@@ -375,55 +382,70 @@ function Stats({ status }) {
 
 const ICON_BOLT = <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
 
+function ProgressLine({ label, done, total, hint }) {
+  return (
+    <div className="sync-step">
+      <div className="row">
+        <span>{label}</span>
+        {total > 0 ? <span className="progress-count">{done} / {total}</span>
+          : <span className="muted">{hint}</span>}
+      </div>
+      {total > 0 && (
+        <div className="progress-bar big" role="progressbar" aria-label={label}
+          aria-valuenow={done} aria-valuemin={0} aria-valuemax={total}>
+          <div style={{ width: (100 * done / total) + '%' }} />
+        </div>
+      )}
+    </div>
+  )
+}
+
 function SyncProgress({ status, onSync, onStop }) {
   const { t } = useLanguage()
-  const { progress, syncing } = status
-  const pct = progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0
+  const { progress, syncing, phase, scan = {} } = status
+  const current = scan.current || progress.current
+  const waiting = scanningCard(phase)
+  const title = phase === 'complete' && scan.cached ? 'pollComplete'
+    : phaseLabels[phase] || (syncing ? 'syncingTitle' : 'sync')
   const modeText = status.sync_mode === 'event'
     ? t(status.event_listening ? 'eventListening' : 'eventReconnecting', { seconds: status.poll_interval })
     : t('pollingSync', { seconds: status.poll_interval })
-  // 进度 60s 无变化且仍在同步中 → 判定卡住，提示相机可能已断线并提供停止入口
   const [stalled, setStalled] = useState(false)
   useEffect(() => {
     setStalled(false)
     if (!syncing) return
     const t = setTimeout(() => setStalled(true), 60000)
     return () => clearTimeout(t)
-  }, [syncing, progress.done, progress.total, progress.current])
+  }, [syncing, phase, scan.files, scan.done, scan.total, progress.done, progress.total, current])
   return (
     <div className="card sync-card">
       <div className="row" style={{ marginBottom: 10 }}>
         <h2 style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
           <span className="sync-icon"><Icon paths={ICON_BOLT} size={14} /></span>
-          {syncing ? t('syncingTitle') : t('sync')}
+          {t(title)}
         </h2>
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          {progress.total > 0 && (
-            <span className="progress-count">{progress.done} / {progress.total}</span>
-          )}
-          {syncing && stalled && (
-            <button className="ghost" onClick={onStop}>{t('stopSync')}</button>
-          )}
-          <button onClick={onSync} disabled={syncing || !status.camera_online}>
-            {syncing ? t('syncing') : t('syncNow')}
-          </button>
-        </div>
+        {syncing ? (
+          <button className="ghost" onClick={onStop} disabled={phase === 'saving'}>{t('stopSync')}</button>
+        ) : (
+          <button onClick={onSync} disabled={!status.camera_online}>{t('syncNow')}</button>
+        )}
       </div>
       {syncing && stalled && (
-        <div className="warning" style={{ margin: '8px 0' }}>
-          {t('stalledSync')}
-        </div>
+        <div className="warning" style={{ margin: '8px 0' }}>{t('stalledSync')}</div>
       )}
-      {(syncing || progress.total > 0) && (
-        <div className="progress-wrap">
-          <div className="progress-bar big">
-            <div style={{ width: `${pct}%` }} />
-          </div>
-        </div>
+      {scan.files != null && (
+        <div className="muted">{phase === 'scanning' ? t('filesFound', { files: scan.files })
+          : t('scanSummary', { files: scan.files, cached: scan.cached })}</div>
       )}
-      {progress.current && (
-        <div className="current-path">{progress.current}</div>
+      {(syncing || scan.files != null || progress.total > 0) && (
+        <>
+          <ProgressLine label={t('checkFiles')} done={scan.done} total={scan.total}
+            hint={phase === 'scanning' ? t('readingCard') : '—'} />
+          <ProgressLine label={t('transferFiles')} done={progress.done} total={progress.total}
+            hint={waiting ? t('waitingForScan') : phase === 'complete' ? t('noTransfers') : '—'} />
+        </>
       )}
+      {current && <div className="current-path">{current}</div>}
       <div className="muted sync-footer">
         {t('backupFolder')} <span className="mono">{status.nas_path}</span>
         {status.auto_sync && <><span className="foot-dot on" style={{ marginLeft: 10 }} />{modeText}</>}
