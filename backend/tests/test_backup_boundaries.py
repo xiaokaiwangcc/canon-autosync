@@ -85,6 +85,8 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         return files
 
     async def test_automatic_poll_rotates_checks_and_always_checks_new_files(self):
+        # Test the fast-link schedule independently of OS HTTP client setup time.
+        self.enterContext(patch("app.sync.perf_counter", return_value=0.0))
         files = await self.prime_auto_scan(411)
         self.camera.download = AsyncMock(side_effect=AssertionError("Unexpected download"))
         visited = set()
@@ -244,6 +246,8 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.scan["done"], 414)
 
     async def test_shutter_during_background_check_jumps_ahead_of_next_batch(self):
+        # Test the fast-link schedule independently of OS HTTP client setup time.
+        self.enterContext(patch("app.sync.perf_counter", return_value=0.0))
         files = await self.prime_auto_scan(40)
         self.engine.invalidate_scan()
         added = PHOTO.replace("0001", "9999")
