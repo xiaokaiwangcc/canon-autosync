@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -56,6 +57,12 @@ class _FakeCamera(CanonCamera):
         self.paths = paths
         self.failure_path = failure_path
         self.downloaded = []
+
+    async def file_version(self, href, client):
+        return len(href), "2026-09-06T12:00:00", "prefix:" + hashlib.sha256(href.encode()).hexdigest()
+
+    async def device_info(self):
+        return {}
 
     async def list_all_files(self):
         return self.paths

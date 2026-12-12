@@ -1,13 +1,15 @@
 import asyncio
+import hashlib
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 
-from .backup import BackupTarget, media_path, publish_backup, run_io
-from .ccapi import CanonCamera, CameraUnreachable, EventPollUnsupported, SyncStopped
+from .backup import BackupTarget, local_sample, media_path, publish_backup, run_io
+from .ccapi import CanonCamera, CameraUnreachable, CapabilityUnsupported, EventPollUnsupported, SyncStopped
 from .config import APP_VERSION, Config
 from .state import State
 
@@ -24,6 +26,7 @@ class SyncEngine:
         self.syncing = False
         self.camera_online = False
         self.camera_files: list[str] = []
+        self.file_versions = {}
         self.progress = {"current": None, "done": 0, "total": 0}
         self.camera_info = {
             "device": None,
@@ -58,6 +61,7 @@ class SyncEngine:
         self.config = config
         if previous.camera_connection != config.camera_connection:
             self.camera_files = []
+            self.file_versions = {}
             self.camera_online = False
             self.camera_warning = None
             self._clear_info()
@@ -127,6 +131,23 @@ class SyncEngine:
         self._info_refreshed_at = 0.0
         self.event_listening = False
 
+    def backup_target(self) -> BackupTarget:
+        target = BackupTarget.from_config(self.config)
+        device = self.camera_info["device"] or {}
+        serial = device.get("serialnumber")
+        serial = serial.strip() if isinstance(serial, str) else None
+        return replace(target, source=f"serial:{serial}") if serial else target
+
+    async def _read_device(self):
+        config = self.config
+        try:
+            device = await self.camera().device_info()
+        except CapabilityUnsupported:
+            device = None
+        if config is self.config:
+            self.camera_info["device"] = device
+            self._device_fetched = True
+
     async def refresh_camera_info(self, force: bool = False) -> None:
         """刷新电量/温度/卡状态（节流）；设备信息仅在首次连接后获取一次。
 
@@ -141,9 +162,7 @@ class SyncEngine:
         info = self.camera_info
         if not self._device_fetched:
             try:
-                info["device"] = await cam.device_info()
-                if config is self.config:
-                    self._device_fetched = True
+                await self._read_device()
             except Exception:
                 info["device"] = None
         if config is not self.config:
@@ -213,13 +232,34 @@ class SyncEngine:
             self.camera_warning = None
         return None
 
+    async def read_versions(self, cam, files, *, stoppable=False):
+        versions = {}
+        async with cam.client(timeout=cam.timeout) as client:
+            for href in files:
+                if stoppable and self._stop_requested:
+                    raise SyncStopped()
+                if Path(href).suffix.lower() not in IMAGE_EXTS:
+                    continue
+                try:
+                    path = media_path(href)
+                except ValueError:
+                    continue
+                if path not in versions:
+                    try:
+                        versions[path] = await cam.file_version(href, client)
+                    except (CameraUnreachable, httpx.HTTPError):
+                        versions[path] = None
+        return versions
+
+    def current_id(self, target, href):
+        return target.file_id(href, self.file_versions.get(media_path(href)))
+
     async def sync_once(self) -> dict:
         if self.syncing:
             return {"skipped": True, "reason": "正在同步中，已跳过"}
         self._stop_requested = False
         self.syncing = True
         config = self.config
-        target = BackupTarget.from_config(config)
         self.progress = {"current": None, "done": 0, "total": 0}
         try:
             health_error = await self._guard_health()
@@ -227,8 +267,11 @@ class SyncEngine:
                 log.warning("同步被暂停：%s", health_error[0])
                 self.state.set_error(*health_error)
                 return {"error": health_error[0]}
+            await self._read_device()
+            target = self.backup_target()
             cam = self.camera()
             files = await cam.list_all_files()
+            self.file_versions = await self.read_versions(cam, files, stoppable=True)
             self.camera_files = files
             pending = self.pending_files(target)
             self.pending_count = len(pending)
@@ -244,7 +287,11 @@ class SyncEngine:
                     return {"stopped": True}
                 try:
                     self.progress["current"] = cam_path
-                    dest, size = await self._download(cam, target, cam_path, file_id)
+                    version = self.file_versions.get(media_path(cam_path))
+                    dest, size, file_id = await self._download(cam, target, cam_path, file_id, version)
+                    if dest is None:
+                        self.pending_count = max(0, self.pending_count - 1)
+                        continue
                     self.state.mark_synced(file_id, size, dest, href=cam_path, root=target.root)
                     log.info("已备份 %s → %s（%.1f MB）", cam_path, dest, size / 1024 / 1024)
                     if self.pending_count > 0:
@@ -308,7 +355,7 @@ class SyncEngine:
             finally:
                 self.syncing = False
 
-    async def _download(self, cam: CanonCamera, target: BackupTarget, href: str, file_id: str) -> tuple[Path, int]:
+    async def _download(self, cam: CanonCamera, target: BackupTarget, href: str, file_id: str, version) -> tuple[Path | None, int, str]:
         dest = target.root / media_path(href)
         await run_io(target.prepare_directory, dest)
         temp = dest.with_name(f".canon-autosync-{uuid4().hex}.part")
@@ -320,10 +367,27 @@ class SyncEngine:
             )
             if self._stop_requested:
                 raise SyncStopped()
+            if version is None:
+                def content_id():
+                    digest = hashlib.sha256()
+                    with temp.open("rb") as source:
+                        while block := source.read(1024 * 1024):
+                            digest.update(block)
+                    return "sha256:" + digest.hexdigest()
+
+                version = await run_io(content_id)
+                file_id = target.file_id(href, version)
+                self.file_versions[media_path(href)] = version
+                if self.state.is_synced(file_id) or self.state.is_ignored(file_id):
+                    return None, size, file_id
+            else:
+                mode, digest = version[2].split(":", 1)
+                if version[0] != size or await run_io(local_sample, temp, size, mode) != digest:
+                    raise ValueError("扫描后相机文件已变化，将在下次同步时重新核对")
             published = await run_io(
-                publish_backup, target, temp, dest, file_id, self.state.destination_claimed,
+                publish_backup, target, temp, dest, file_id,
             )
-            return published, size
+            return published, size, file_id
         finally:
             try:
                 await run_io(lambda: temp.unlink(missing_ok=True))
@@ -431,18 +495,19 @@ class SyncEngine:
             if Path(href).suffix.lower() not in IMAGE_EXTS:
                 continue
             try:
-                file_id = target.file_id(href)
+                file_id = self.current_id(target, href)
             except ValueError:
                 log.warning("跳过无效的相机文件路径：%r", href)
                 continue
-            ignored = self.state.is_ignored(file_id)
-            if not self.state.is_synced(file_id) and (include_ignored or not ignored):
+            verified = self.file_versions.get(media_path(href)) is not None
+            ignored = verified and self.state.is_ignored(file_id)
+            if (not verified or not self.state.is_synced(file_id)) and (include_ignored or not ignored):
                 pending.setdefault(file_id, (href, file_id, ignored))
         return list(pending.values())
 
     def recount_pending(self) -> None:
         """已备份记录被清空后（如更换备份目录）重算待备份数，让 status 立即反映。"""
-        self.pending_count = len(self.pending_files(BackupTarget.from_config(self.config)))
+        self.pending_count = len(self.pending_files(self.backup_target()))
 
     def status(self) -> dict:
         error, error_en = self.state.error_messages()

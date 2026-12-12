@@ -8,10 +8,13 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+
+import httpx
 from urllib.parse import urlsplit
 
 from app import main
-from app.ccapi import CameraUnreachable
+from app.backup import local_sample
+from app.ccapi import CameraUnreachable, CanonCamera
 from app.config import Config, load_config, save_config
 from app.state import State
 from app.sync import SyncEngine
@@ -51,13 +54,15 @@ class CameraHandler(BaseHTTPRequestHandler):
             body = (json.dumps({"path": first}) + json.dumps({"path": [PHOTO]})).encode()
         elif path == EVENT:
             body = json.dumps({"addedcontents": [PHOTO]}).encode()
+        elif path == PHOTO and "kind=info" in self.path:
+            body = json.dumps({"filesize": len(PHOTO_BYTES), "lastmodifieddate": "Sun, 06 Sep 2026 12:00:00 +0800"}).encode()
         elif path == PHOTO:
             body = PHOTO_BYTES
         else:
             self.send_error(404)
             return
         self.send_response(200)
-        self.send_header("Content-Type", "image/jpeg" if path == PHOTO else "application/json")
+        self.send_header("Content-Type", "image/jpeg" if path == PHOTO and "kind=info" not in self.path else "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -80,6 +85,28 @@ class CameraTransportTests(unittest.IsolatedAsyncioTestCase):
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
+
+    async def test_version_reads_bounded_ranges_and_detects_changed_middle(self):
+        camera = CanonCamera("127.0.0.1")
+        payload = bytearray(b"x" * 50000)
+        ranges = []
+        def serve(request):
+            if request.url.params.get("kind") == "info":
+                return httpx.Response(200, json={"filesize": len(payload), "lastmodifieddate": "2026-09-06T12:00:00"})
+            start, end = map(int, request.headers["range"][6:].split("-"))
+            ranges.append((start, end))
+            return httpx.Response(206, content=bytes(payload[start:end + 1]),
+                                  headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            before = await camera.file_version(PHOTO, client)
+            self.assertEqual(sum(end - start + 1 for start, end in ranges), 12288)
+            original = self.folder / "original.jpg"
+            original.write_bytes(payload)
+            self.assertEqual(before[2], "ranges:" + local_sample(original, len(payload), "ranges"))
+            payload[len(payload) // 2] = 42
+            after = await camera.file_version(PHOTO, client)
+            self.assertEqual(before[:2], after[:2])
+            self.assertNotEqual(before[2], after[2])
 
     def certificate(self, name):
         cert = self.folder / (name + ".pem")

@@ -133,7 +133,7 @@ DATA_DIR=./data                      # 配置与同步记录存储位置
 
 - **host 网络模式**：相机经 Wi-Fi 接入宿主机网络（如 NAS 发射的 AP 热点），容器需共享宿主机网络栈才能直连相机 IP，故 `docker-compose.yml` 使用 `network_mode: host`，端口固定 8315
 - **数据持久化**：配置/同步记录存于 `DATA_DIR` 卷、照片存于 `BACKUP_DIR` 卷，升级不丢失
-- **访问控制**：NAS 版使用 HTTP Basic 登录。跨不可信网络访问时，通过 HTTPS 反向代理提供服务。
+- **访问控制**：Docker 版使用 HTTP Basic 登录。跨不可信网络访问时，通过 HTTPS 反向代理提供服务。
 - 多阶段构建：Node构建前端 → Python 3.12 单容器托管（单端口 8315）
 
 ## 打包飞牛 fnOS 应用（.fpk）
@@ -150,7 +150,7 @@ DATA_DIR=./data                      # 配置与同步记录存储位置
 - 依赖飞牛官方 Python 运行时（`install_dep_apps=python312`），首次启动自动创建 venv 并 pip install（需 NAS 能访问 PyPI）
 - 安装向导询问相机 IP 和备份目录；使用自定义目录需在 应用设置 → 授权目录中授权
 - 配置和同步记录存于应用数据目录（`TRIM_PKGVAR`），升级不丢失；日志在 `app.log`
-- 首次启动会在应用数据目录生成 `api-password`。使用用户名 `canon` 和该文件中的密码登录；如果应用窗口未弹出登录框，直接在浏览器打开 `http://<NAS IP>:8315`。
+- 从飞牛桌面打开「佳能备份」即可使用。任何能访问 `http://<NAS IP>:8315` 的设备也能免密查看备份和修改设置。
 
 ## API
 

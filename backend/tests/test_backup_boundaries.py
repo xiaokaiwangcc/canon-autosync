@@ -1,5 +1,7 @@
 import asyncio
 import errno
+import io
+import hashlib
 import json
 import os
 import tempfile
@@ -10,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app import access, main
-from app.backup import BackupTarget, media_path
+from app.backup import BackupTarget, local_sample, matches_legacy_backup, media_path
 from app.ccapi import CanonCamera, EventPollUnsupported
 from app.config import Config, load_config, save_config
 from app.state import State
@@ -37,11 +39,18 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.state = State(self.config)
         self.engine = SyncEngine(self.config, self.state)
         self.camera = CanonCamera(self.config.camera_ip)
+        self.camera.device_info = AsyncMock(return_value={})
         self.camera.list_all_files = AsyncMock(return_value=[PHOTO])
+        self.camera.file_version = AsyncMock(return_value=(5, "2026-09-06T12:00:00", "prefix:" + hashlib.sha256(b"photo").hexdigest()))
         self.camera.delete = AsyncMock()
         self.engine.camera = lambda: self.camera
 
     async def sync_response(self, response):
+        if response.is_stream_consumed:
+            self.camera.file_version.return_value = (
+                len(response.content), self.camera.file_version.return_value[1],
+                "prefix:" + hashlib.sha256(response.content).hexdigest(),
+            )
         transport = httpx.MockTransport(lambda request: response)
         client = httpx.AsyncClient
         with patch("app.ccapi.httpx.AsyncClient", side_effect=lambda **kwargs: client(transport=transport, **kwargs)):
@@ -68,12 +77,164 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.target.file_id(PHOTO), self.target.file_id(ALIAS))
         self.assertEqual((self.target.root / media_path(PHOTO)).read_bytes(), b"original")
         async with self.app_client() as client:
-            response = await client.delete("/api/files", params={"path": self.target.file_id(PHOTO)})
+            response = await client.delete("/api/files", params={"path": self.engine.current_id(self.target, PHOTO)})
             self.assertEqual(response.status_code, 200)
             self.assertTrue((await client.get("/api/pending")).json()[0]["ignored"])
             response = await client.post("/api/files/restore", params={"path": ALIAS})
             self.assertEqual(response.json(), {"ok": True})
             self.assertFalse((await client.get("/api/pending")).json()[0]["ignored"])
+
+    async def test_link_old_ip_before_first_serial_binding(self):
+        await self.sync_response(httpx.Response(200, content=b"photo"))
+        previous_id = self.engine.current_id(self.target, PHOTO)
+        address = {"camera_ip": self.config.camera_ip, "camera_port": self.config.camera_port}
+        moved = self.config.model_copy(update={"camera_ip": "192.0.2.7"})
+        self.engine.apply_config(moved)
+        self.camera.device_info.return_value = {"serialnumber": "R7-test"}
+        self.camera.list_all_files.return_value = [PHOTO, SECOND]
+        self.camera.download = AsyncMock(side_effect=AssertionError("Unexpected transfer"))
+        async with self.app_client() as client:
+            url = "/api/camera/link-backups"
+            preview = (await client.post(url, json=address)).json()
+            self.assertEqual((preview["count"], preview["remaining"]), (1, 1))
+            self.assertTrue(self.state.is_synced(previous_id))
+            bad = await client.post(url, json={**address, "preview_token": "stale"})
+            self.assertEqual(bad.status_code, 409)
+            linked = await client.post(url, json={**address, "preview_token": preview["token"]})
+            self.assertEqual(linked.status_code, 200)
+        restored = State(moved)
+        self.assertTrue(restored.is_synced(self.engine.current_id(self.engine.backup_target(), PHOTO)))
+        self.assertEqual(restored.synced_count(self.target.root), 1)
+        self.assertEqual(self.engine.pending_count, 1)
+        self.camera.list_all_files.return_value = [PHOTO]
+        self.assertEqual((await self.engine.sync_once())["downloaded"], 0)
+        self.camera.download.assert_not_awaited()
+
+    async def test_same_body_skips_transfer_after_address_change_and_restart(self):
+        self.camera.device_info.return_value = {"serialnumber": "12345"}
+        await self.sync_response(httpx.Response(200, content=b"photo"))
+        self.camera.download = AsyncMock(side_effect=AssertionError("Unexpected transfer"))
+        self.assertEqual((await self.engine.sync_once())["downloaded"], 0)
+        moved = self.config.model_copy(update={"camera_ip": "192.0.2.7", "camera_port": 8081})
+        engine = SyncEngine(moved, State(moved))
+        engine.camera = lambda: self.camera
+        self.assertEqual((await engine.sync_once())["downloaded"], 0)
+        self.camera.download.assert_not_awaited()
+
+        engine.apply_config(self.config)
+        self.camera.device_info.return_value = {"serialnumber": "67890"}
+        self.camera.download = AsyncMock(side_effect=OSError("simulated transfer failure"))
+        self.assertEqual((await engine.sync_once())["failed"], 1)
+        self.camera.download.assert_awaited_once()
+
+    async def test_new_body_cannot_claim_address_records_without_confirmation(self):
+        await self.sync_response(httpx.Response(200, content=b"photo"))
+        self.camera.device_info.return_value = {"serialnumber": "other-body"}
+        result = await self.sync_response(httpx.Response(200, content=b"other"))
+        self.assertEqual(result["downloaded"], 1)
+        self.assertEqual(self.state.synced_count(self.target.root), 2)
+
+    async def test_same_body_reused_card_path_with_equal_size_and_time(self):
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        await self.sync_response(httpx.Response(200, content=b"first"))
+        result = await self.sync_response(httpx.Response(200, content=b"other"))
+        self.assertEqual(result["downloaded"], 1)
+        records = self.state.snapshot_synced(self.target.root)
+        self.assertEqual({Path(meta["dest"]).read_bytes() for _, meta in records}, {b"first", b"other"})
+        self.assertEqual((await self.sync_response(httpx.Response(200, content=b"first")))["downloaded"], 0)
+
+    async def test_legacy_link_checks_camera_bytes_and_requires_opt_in_for_old_ignores(self):
+        dest = self.target.root / media_path(PHOTO)
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"photo")
+        self.state.mark_synced(self.target.file_id(PHOTO), 5, dest, href=PHOTO, root=self.target.root)
+        legacy_ignore = self.target.file_id(SECOND)
+        self.state.ignore(legacy_ignore, self.target.root)
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        self.camera.list_all_files.return_value = [PHOTO, SECOND]
+        address = {"camera_ip": self.config.camera_ip, "camera_port": self.config.camera_port}
+        async with self.app_client() as client:
+            url = "/api/camera/link-backups"
+            preview = (await client.post(url, json=address)).json()
+            self.assertEqual(preview["count"], 1)
+            self.assertEqual(preview["ignored"], 0)
+            self.assertEqual(preview["review_ignored"], [media_path(SECOND).as_posix()])
+            version = self.camera.file_version.return_value
+            self.camera.file_version.return_value = (*version[:2], "prefix:" + hashlib.sha256(b"other").hexdigest())
+            self.assertEqual((await client.post(url, json={**address, "preview_token": preview["token"]})).status_code, 409)
+            changed = (await client.post(url, json=address)).json()
+            self.assertEqual(changed["unverified"], [media_path(PHOTO).as_posix()])
+            self.assertEqual(changed["count"], 0)
+            self.camera.file_version.return_value = version
+            result = (await client.post(url, json={**address, "preview_token": preview["token"]})).json()
+            self.assertEqual(result["remaining"], 1)
+            self.assertTrue(self.state.is_ignored(legacy_ignore))
+            preview = (await client.post(url, json=address)).json()
+            selected = await client.post(url, json={
+                **address, "preview_token": preview["token"], "confirm_ignored": preview["review_ignored"],
+            })
+            self.assertEqual(selected.json()["ignored"], 1)
+        self.assertEqual((await self.engine.sync_once())["downloaded"], 0)
+        self.camera.list_all_files.return_value = [SECOND]
+        self.assertEqual((await self.sync_response(httpx.Response(200, content=b"other")))["downloaded"], 1)
+
+    async def test_link_verified_ignore_survives_restart(self):
+        self.camera.file_version.return_value = (5, "2026-09-06T12:00:00", "prefix:" + hashlib.sha256(b"photo").hexdigest())
+        self.state.ignore(self.target.file_id(PHOTO, self.camera.file_version.return_value), self.target.root)
+        self.target.root.mkdir()
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        params = {"camera_ip": self.config.camera_ip, "camera_port": self.config.camera_port}
+        async with self.app_client() as client:
+            url = "/api/camera/link-backups"
+            preview = (await client.post(url, json=params)).json()
+            self.assertEqual((preview["ignored"], preview["review_ignored"]), (1, []))
+            self.assertEqual((await client.post(url, json={**params, "preview_token": preview["token"]})).status_code, 200)
+        restored = State(self.config)
+        self.assertTrue(restored.is_ignored(self.engine.current_id(self.engine.backup_target(), PHOTO)))
+
+    async def test_missing_metadata_checks_complete_content_before_skipping(self):
+        self.camera.file_version.return_value = None
+        contents = iter((b"first", b"other", b"first"))
+        async def download(href, dest, **kwargs):
+            data = next(contents)
+            dest.write_bytes(data)
+            return len(data)
+        self.camera.download = download
+        for expected in (1, 1, 0):
+            self.assertEqual((await self.engine.sync_once())["downloaded"], expected)
+        self.assertEqual(self.state.synced_count(self.target.root), 2)
+
+    def test_legacy_r7_cr3_requires_matching_embedded_exif_time(self):
+        import struct
+
+        dest = self.target.root / "photo.CR3"
+        dest.parent.mkdir()
+        date = b"2026:09:06 12:00:00" + bytes(1)
+        tiff = b"II" + struct.pack("<HIH", 42, 8, 1)
+        tiff += struct.pack("<HHIII", 36867, 2, len(date), 26, 0) + date
+        dest.write_bytes(struct.pack(">I", len(tiff) + 8) + b"CMT2" + tiff + bytes(20000))
+        size = dest.stat().st_size
+        sample = "ranges:" + local_sample(dest, size, "ranges")
+        meta = {"size": size, "dest": str(dest)}
+        self.assertTrue(matches_legacy_backup(self.target, meta, (size, "2026-09-06T12:00:00", sample)))
+        self.assertFalse(matches_legacy_backup(self.target, meta, (size, "2026-12-12T12:00:00", sample)))
+
+    async def test_new_camera_address_reuses_identical_backup(self):
+        await self.sync_response(httpx.Response(200, content=b"photo"))
+        old_id = self.engine.current_id(self.target, PHOTO)
+        self.config.camera_ip = "192.0.2.7"
+        new_id = self.engine.current_id(BackupTarget.from_config(self.config), PHOTO)
+        self.assertNotEqual(old_id, new_id)
+        await self.sync_response(httpx.Response(200, content=b"photo"))
+        dest = self.target.root / media_path(PHOTO)
+        self.assertEqual(list(dest.parent.iterdir()), [dest])
+        async with self.app_client() as client:
+            first = await client.delete("/api/files", params={"path": old_id})
+            self.assertFalse(first.json()["deleted_file"])
+            self.assertEqual(dest.read_bytes(), b"photo")
+            last = await client.delete("/api/files", params={"path": new_id})
+            self.assertTrue(last.json()["deleted_file"])
+            self.assertFalse(dest.exists())
 
     async def test_interrupted_download_preserves_existing_file(self):
         existing = self.target.root / media_path(PHOTO)
@@ -118,7 +279,7 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         result = await self.sync_response(httpx.Response(200, content=b"complete"))
         self.assertEqual(result["downloaded"], 1)
         self.assertEqual(list(existing.parent.iterdir()), [existing])
-        self.assertEqual(self.state.get_synced(self.target.file_id(PHOTO), self.target.root)["dest"], str(existing))
+        self.assertEqual(self.state.get_synced(self.engine.current_id(self.target, PHOTO), self.target.root)["dest"], str(existing))
 
     @unittest.skipIf(os.name == "nt", "Windows uses an exclusive rename")
     async def test_network_share_without_hard_links_can_publish(self):
@@ -136,14 +297,14 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.camera.delete.assert_not_awaited()
         self.assertFalse(self.state_file.exists())
         await self.state.flush(force=True)
-        self.assertTrue(State(self.config).is_synced(self.target.file_id(PHOTO)))
+        self.assertTrue(State(self.config).is_synced(self.engine.current_id(self.target, PHOTO)))
 
     async def test_delete_sees_file_and_record_committed_to_disk(self):
         self.config.delete_after_sync = True
 
         async with self.app_client() as client:
             async def delete(href):
-                file_id = self.target.file_id(href)
+                file_id = self.engine.current_id(self.target, href)
                 record = State(self.config).get_synced(file_id, self.target.root)
                 response = await client.delete("/api/files", params={"path": file_id})
                 self.assertEqual(response.status_code, 409)
@@ -316,10 +477,34 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         unrelated.write_bytes(b"private")
         async with self.app_client() as client:
             self.assertEqual((await client.get("/api/preview", params={"path": str(unrelated)})).status_code, 404)
-            response = await client.get("/api/preview", params={"id": self.target.file_id(PHOTO)})
+            response = await client.get("/api/preview", params={"id": self.engine.current_id(self.target, PHOTO)})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.content, b"backup")
             self.assertIn("private", response.headers["cache-control"])
+
+    async def test_backup_thumbnails_apply_exif_orientation(self):
+        from PIL import Image
+
+        self.enterContext(patch.object(main, "THUMB_CACHE_DIR", self.workspace / "thumbs"))
+        image = Image.new("RGB", (80, 40), "blue")
+        image.paste("red", (0, 0, 40, 40))
+        async with self.app_client() as client:
+            for tag in (1, 6, 8):
+                href = PHOTO.replace("0001", str(tag))
+                path = self.target.root / media_path(href)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                exif = Image.Exif()
+                exif[274] = tag
+                image.save(path, exif=exif)
+                key = self.target.file_id(href)
+                self.state.mark_synced(key, path.stat().st_size, path, href=href, root=self.target.root)
+                response = await client.get("/api/preview", params={"id": key, "size": 40})
+                self.assertEqual(response.status_code, 200)
+                with Image.open(io.BytesIO(response.content)) as thumb:
+                    self.assertEqual(thumb.size, (40, 20) if tag == 1 else (20, 40))
+                    red, _, blue = thumb.getpixel((5, 5))
+                    self.assertEqual(red > blue, tag != 8)
+                    self.assertEqual(thumb.getexif().get(274, 1), 1)
 
     async def test_thumbnail_endpoint_cannot_serve_camera_html(self):
         transport = httpx.MockTransport(lambda request: httpx.Response(
@@ -337,6 +522,30 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get("/api/status")).status_code, 403)
         async with self.app_client(peer=("192.0.2.42", 12345)) as client:
             self.assertEqual((await client.get("/api/status")).status_code, 403)
+
+    async def test_manual_scan_groups_identical_backup_contents(self):
+        for name, content in (("a", b"same"), ("b", b"same"), ("c", b"diff"), ("d", b"unique")):
+            href = PHOTO.replace("0001", name)
+            dest = self.target.root / media_path(href)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            self.state.mark_synced(self.target.file_id(href), len(content), dest, href=href, root=self.target.root)
+        async with self.app_client() as client:
+            response = await client.post("/api/files/duplicates")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "groups": [["sd/DCIM/IMG_a.JPG", "sd/DCIM/IMG_b.JPG"]], "skipped": 0,
+        })
+
+    async def test_fpk_accepts_network_requests_without_password(self):
+        (self.workspace / "api-password").write_text("old-password", encoding="utf-8")
+        with patch("app.access.DATA_DIR", self.workspace), patch.dict(
+            os.environ, {"CANON_ALLOW_PASSWORDLESS_NETWORK": "1"}, clear=True,
+        ):
+            async with self.app_client(password=access.api_password(), host="nas.local", peer=("192.168.1.5", 12345)) as client:
+                self.assertEqual((await client.get("/api/status")).status_code, 200)
+                response = await client.post("/api/config", json=self.config.model_dump(), headers={"Origin": "http://other.local"})
+                self.assertEqual(response.status_code, 403)
 
     def test_generated_api_password_is_reused(self):
         with patch("app.access.DATA_DIR", self.workspace), patch.dict(

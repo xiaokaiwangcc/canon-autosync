@@ -17,6 +17,11 @@ async function req(path, options) {
 export const api = {
   status: () => req('/api/status'),
   config: () => req('/api/config'),
+  linkBackups: (params) => req('/api/camera/link-backups', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  }),
   cameraFingerprint: ({ camera_ip, camera_port }) => req('/api/camera/fingerprint', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -38,6 +43,7 @@ export const api = {
     return req(`/api/files?${params}`, { signal })
   },
   deleteFile: (path) => req(`/api/files?path=${encodeURIComponent(path)}`, { method: 'DELETE' }),
+  findDuplicates: () => req('/api/files/duplicates', { method: 'POST' }),
   cleanupMissing: () => req('/api/files/cleanup-missing', { method: 'POST' }),
   clearIgnored: () => req('/api/files/clear-ignored', { method: 'POST' }),
   restoreFile: (path) => req(`/api/files/restore?path=${encodeURIComponent(path)}`, { method: 'POST' }),

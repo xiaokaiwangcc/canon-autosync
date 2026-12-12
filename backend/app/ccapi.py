@@ -1,14 +1,17 @@
 import asyncio
+import hashlib
 import json
 import os
 import re
 import time
+from datetime import datetime
+from email.utils import parsedate_to_datetime
 from collections.abc import Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
-from .backup import run_io
+from .backup import media_path, run_io, sample_offsets
 from .camera_tls import pinned_context
 
 CCAPI_ROOT = "/ccapi/"
@@ -360,6 +363,64 @@ class CanonCamera:
                 else:
                     queue.append(href)
         return sorted(files)
+
+    async def _sample(self, href, size, client):
+        digest = hashlib.sha256()
+        for offset, length in sample_offsets(size):
+            end = offset + length - 1
+            headers = {"Range": f"bytes={offset}-{end}", "Accept-Encoding": "identity"}
+            async with client.stream("GET", self.file_url(href), headers=headers) as response:
+                if response.status_code in (400, 405, 416):
+                    return None
+                response.raise_for_status()
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    return None
+                if response.status_code == 206:
+                    if response.headers.get("content-range") != f"bytes {offset}-{end}/{size}":
+                        return None
+                elif response.status_code != 200 or offset or response.headers.get("content-length") != str(size):
+                    return None
+                data = bytearray()
+                async for chunk in response.aiter_bytes(length):
+                    data.extend(chunk)
+                    if len(data) == length:
+                        break
+                if len(data) != length:
+                    return None
+                digest.update(data)
+                if response.status_code == 200:
+                    return "prefix:" + digest.hexdigest()
+        return "ranges:" + digest.hexdigest()
+
+    async def file_version(self, href: str, client) -> tuple[int, str, str] | None:
+        media_path(href)
+        # Some cameras ignore the query and return the original. Never buffer that body.
+        async with client.stream("GET", self.file_url(href) + "?kind=info") as response:
+            if response.status_code in (400, 404, 405, 501):
+                return None
+            response.raise_for_status()
+            if "json" not in response.headers.get("content-type", "").lower():
+                return None
+            data = bytearray()
+            async for chunk in response.aiter_bytes(8192):
+                data.extend(chunk)
+                if len(data) > 65536:
+                    return None
+        try:
+            info = json.loads(data)
+            size = int(str(info["filesize"]))
+            value = info["lastmodifieddate"]
+            try:
+                timestamp = datetime.fromisoformat(value)
+            except ValueError:
+                timestamp = parsedate_to_datetime(value)
+            if size > 0:
+                sample = await self._sample(href, size, client)
+                if sample:
+                    return size, timestamp.isoformat(), sample
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
+        return None
 
     def file_url(self, href: str) -> str:
         return f"{self.base}{href}"
