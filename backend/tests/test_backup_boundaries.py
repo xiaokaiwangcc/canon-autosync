@@ -4,8 +4,10 @@ import io
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -241,9 +243,6 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.camera.download.assert_awaited_once()
 
     async def test_cache_corruption_and_interruption_are_safe(self):
-        import sqlite3
-        from contextlib import closing
-
         self.seed_serial_records()
         db = self.target.root / ".canon-autosync" / "cache.db"
         await self.engine.sync_once(automatic=True)
@@ -1009,6 +1008,91 @@ class BackupBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.camera.file_version.assert_awaited_once()
         self.assertEqual(self.engine.scan["cached"], 39)
         self.assertEqual((self.target.root / media_path(changed)).read_bytes(), b"photo")
+
+    async def test_cold_directory_with_legacy_backups_limits_remote_checks(self):
+        self.camera.device_info.return_value = {"serialnumber": "R7"}
+        files = [PHOTO.replace("0001", f"{i:04}") for i in range(412)]
+        for href in files:
+            dest = self.target.root / media_path(href)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"photo")
+            self.state.mark_synced(self.target.file_id(href), 5, dest, href=href, root=self.target.root)
+        self.camera.list_all_files.return_value = files
+        self.camera.download = AsyncMock(side_effect=AssertionError("Unexpected original"))
+        result = await self.engine.sync_once(automatic=True)
+        self.assertEqual((result["failed"], result["downloaded"]), (0, 0))
+        self.assertEqual(self.engine.scan["added"], 0)
+        self.assertEqual(self.engine.scan["done"], 3)
+        self.assertEqual(self.engine.scan["recovery_pending"], 409)
+        self.camera.download.assert_not_awaited()
+
+    async def test_upgrade_after_old_directory_invalidation_and_restart(self):
+        files = self.seed_serial_records(413)
+        await self.engine.sync_once()
+        db = self.target.root / ".canon-autosync" / "cache.db"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM scans")
+        files.pop()
+        self.restart_engine()
+        await self.engine.sync_once(automatic=True)
+        self.assertEqual(self.engine.scan["done"], 3)
+        self.assertEqual(self.engine.scan["recovery_pending"], 409)
+        self.assertEqual(self.engine.scan["added"], 0)
+        self.restart_engine()
+        files.pop()
+        await self.engine.sync_once(automatic=True)
+        self.assertEqual(self.engine.scan["removed"], 1)
+        self.assertEqual(self.engine.scan["added"], 0)
+        self.assertLess(self.engine.scan["recovery_pending"], 409)
+        self.assertLessEqual(self.engine.scan["done"], 8)
+        self.camera.download.assert_not_awaited()
+
+    async def test_reconnect_does_not_requeue_completed_review(self):
+        self.seed_serial_records(40)
+        await self.engine.sync_once()
+        self.restart_engine()
+        await self.engine.sync_once(automatic=True)
+        self.assertEqual(self.engine.scan["done"], 5)
+        self.assertEqual(self.engine.scan["review_pending"], 0)
+        self.camera.file_version.reset_mock()
+        await self.engine.sync_once(automatic=True)
+        self.camera.file_version.assert_not_awaited()
+
+    async def test_partial_checkpoint_is_not_a_directory_or_a_transfer_queue(self):
+        files = self.seed_serial_records(411)
+        self.camera.list_all_files.return_value = files[:105]
+        await self.engine.sync_once()
+        self.assertEqual(self.engine.scan["added"], 0)
+        # v1.2.13 saved completed checks without the directory snapshot.
+        db = self.target.root / ".canon-autosync" / "cache.db"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            data = json.loads(conn.execute("SELECT payload FROM scans").fetchone()[0])
+            del data["listing"], data["recovery"]
+            payload = json.dumps(data)
+            conn.execute("UPDATE scans SET payload=?, digest=?",
+                         (payload, hashlib.sha256(payload.encode()).hexdigest()))
+        self.restart_engine()
+        new = PHOTO.replace("IMG_0001", "AAA_0001")
+        self.camera.list_all_files.return_value = [*files, new]
+        async def download(href, dest, **kwargs):
+            self.assertEqual(href, new)
+            return dest.write_bytes(b"photo")
+        self.camera.download.side_effect = download
+        result = await self.engine.sync_once(automatic=True)
+        self.assertEqual(result["downloaded"], 1)
+        self.assertEqual(self.camera.file_version.await_args_list[0].args[0], new)
+        self.assertEqual(self.engine.scan["added"], 0)
+        self.assertEqual(self.engine.scan["recovery_pending"], 306)
+        self.assertEqual(self.engine.scan["done"], 6)
+        self.assertEqual(self.engine.pending_files(self.engine.backup_target()), [])
+        self.enterContext(patch("app.sync.perf_counter", return_value=0))
+        self.engine._probe_seconds = 0
+        for remaining in range(303, -1, -3):
+            result = await self.engine.sync_once(automatic=True)
+            self.assertEqual(result["failed"], 0)
+            self.assertEqual(self.engine.scan["recovery_pending"], remaining)
+            self.assertEqual(self.engine.scan["done"], 3)
+        self.camera.download.assert_awaited_once()
 
     async def test_http_directory_delta_pause_and_resume_request_budget(self):
         from collections import Counter

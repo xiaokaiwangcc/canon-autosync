@@ -441,6 +441,7 @@ function SyncProgress({ status, onSync, onStop, onResume }) {
           : t('scanSummary', { files: scan.files, cached: scan.cached })}
           {(scan.added > 0 || scan.removed > 0) && <> · {t('pathDelta', scan)}</>}
           {scan.restored && scan.cached > 0 && <> · {t('cacheRestored')}</>}
+          {scan.recovery_pending > 0 && <> · {t('recoveryPending', { count: scan.recovery_pending })}</>}
           {scan.review_pending > 0 && <> · {t('reviewPending', { count: scan.review_pending })}</>}
           {scan.reason && <> · {t(scan.reason)}</>}
           {scan.linked > 0 && <> · {t('autoLinked', { count: scan.linked })}</>}</div>

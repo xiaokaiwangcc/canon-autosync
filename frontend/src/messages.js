@@ -92,6 +92,8 @@ export const messages = {
   directoryReplaced: ["目录大幅变化，重新验证当前文件", "The listing changed substantially. Verifying current files."],
   namedChange: ["核对通知涉及的文件", "Checking files named in the notification"],
   resumeSync: ["恢复增量同步", "Resume incremental sync"],
+  recoveringHistory: ["正在分批补齐核对记录", "Restoring verification records in batches"],
+  recoveryPending: ["还有 {count} 个已有备份的路径待补核对记录", "{count} previously recorded paths await verification"],
   reviewPending: ["后台待核对 {count} 个旧文件", "{count} previously seen files left to check in batches."],
   noReusableCache: ["没有可复用的核对记录", "No reusable file checks available"],
   sampleMismatch: ["旧文件样本变化，核对整卡", "A previous sample changed. Checking all files."],

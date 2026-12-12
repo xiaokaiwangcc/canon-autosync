@@ -295,7 +295,8 @@ class SyncEngine:
         self._storage_reviewed = False
         self._modified = set()
         self._unlocated_change = False
-        self._listing = set()
+        self._listing = None
+        self._recovery_waiting = set()
         self._review_pending = set()
         self._scan_epoch = object()
         self._scan_context = None
@@ -414,7 +415,7 @@ class SyncEngine:
         serial = cards[0].get("serialnumber")
         return isinstance(serial, str) and bool(serial.strip().strip("0"))
 
-    def _plan_event_checks(self, paths, context, cached, restoring):
+    def _plan_event_checks(self, paths, context, cached, defer_review):
         """Remove due paths from this poll's skip set, keeping old samples for comparison."""
         announced, self._announced = self._announced, set()
         storage_event, self._storage_event = self._storage_event, False
@@ -422,8 +423,8 @@ class SyncEngine:
         # notification. Verify the named files even when the listing is unchanged.
         for path in announced:
             cached.pop(path, None)
-        additions = paths.keys() - self._listing
-        removed = self._listing - paths.keys()
+        additions = paths.keys() - self._listing if self._listing is not None else set()
+        removed = self._listing - paths.keys() if self._listing is not None else set()
         self.scan.update(added=len(additions), removed=len(removed))
         if additions or removed:
             self._storage_reviewed = False
@@ -453,7 +454,7 @@ class SyncEngine:
             self.scan["reason"] = "namedChange"
         self._listing = set(paths)
         self._review_pending.intersection_update(cached)
-        if self._review_pending and not restoring:
+        if self._review_pending and not defer_review:
             due = [p for p in cached if p in self._review_pending]
             if storage_event and len(due) >= 3:
                 ordered = sorted(due)
@@ -525,21 +526,28 @@ class SyncEngine:
         paths = self._media_paths(files)
         index = None
         restoring = False
+        missing_checkpoint = set()
         self.scan.update(files=len(files), total=len(paths))
         if automatic and self._restore_allowed and target.source:
-            checkpoint, pending, previous, reviewed = await run_io(
+            saved = await run_io(
                 read_checkpoint, target, paths, self.state,
             )
             if epoch is not self._scan_epoch:
                 raise CardChanged()
-            self._review_pending = pending
-            self._storage_reviewed = reviewed
+            checkpoint = saved.files
+            log.info("读取目录缓存：%s，匹配当前路径 %d/%d", saved.status, len(checkpoint), len(paths))
+            self._review_pending = saved.pending
+            self._storage_reviewed = saved.reviewed
+            self._listing = saved.listing
+            self._recovery_waiting = saved.recovery
             self.file_versions = {}
-            self._scan_context = previous
-            self._listing = set(checkpoint)
-            if self._card_changed(previous, context):
+            self._scan_context = saved.context
+            if saved.status == "invalidated" or self._card_changed(saved.context, context):
                 checkpoint = {}
                 self._scan_reason = "cardIdentityChanged"
+            elif saved.status in {"missingDatabase", "noCameraCheckpoint"} or (
+                    saved.status == "loaded" and saved.listing is None):
+                missing_checkpoint = paths.keys() - checkpoint.keys()
             if checkpoint:
                 self.phase = "matching"
                 index = await run_io(self._backup_index, target, paths, True)
@@ -560,10 +568,11 @@ class SyncEngine:
                 self.file_versions = versions
                 self._observed_versions = samples
                 restoring = bool(versions)
-                if not self._has_card_serial() and not self._review_pending:
-                    self._review_pending.update(versions)
+                log.info("目录缓存恢复：当前目录 %d 项，匹配缓存 %d 项，本地验证通过 %d 项",
+                         len(paths), len(checkpoint), len(versions))
         self._restore_allowed = False
-        if self._card_changed(self._scan_context, context):
+        if self._scan_reason == "cardIdentityChanged" or self._card_changed(self._scan_context, context):
+            self._listing = None
             self.file_versions = {}
             self._observed_versions = {}
             self._review_pending.clear()
@@ -574,12 +583,13 @@ class SyncEngine:
         cached = self._reuse_versions(target, paths, restoring) if automatic else {}
         if automatic and paths and not cached and not restoring:
             self.scan["reason"] = self._scan_reason or "noReusableCache"
-            log.info("整卡核对 %d 项，原因 %s", len(paths), self.scan["reason"])
+            log.info("目录共 %d 项，原因 %s", len(paths), self.scan["reason"])
         change_reason = self._scan_reason
         self._scan_reason = None
-        new_paths = paths.keys() - self._listing if self._listing else set()
+        new_paths = paths.keys() - self._listing if self._listing is not None else set()
+        named = self._announced.copy()
         modified, self._modified = self._modified, set()
-        self._plan_event_checks(paths, context, cached, restoring)
+        self._plan_event_checks(paths, context, cached, restoring or bool(self._recovery_waiting))
         if change_reason:
             self.scan["reason"] = change_reason
         if target.source and (change_reason or not automatic):
@@ -591,11 +601,27 @@ class SyncEngine:
             candidates = {p: href for p, href in paths.items() if p not in cached}
             index = await run_io(self._backup_index, target, candidates, not cached) if candidates else ({}, {}, False)
         records, exclusions, opaque = index
+        # Old checkpoints contain completed probes, not a complete directory listing.
+        # Leave known NAS names without a probe for bounded recovery. New names
+        # without NAS history and explicitly announced changes still run immediately.
+        if not automatic or change_reason:
+            self._recovery_waiting.clear()
+        else:
+            self._recovery_waiting.update(missing_checkpoint.intersection(records.keys() | exclusions.keys()))
+            self._recovery_waiting.intersection_update(paths)
+            self._recovery_waiting.difference_update(named | new_paths)
+            budget = 0 if restoring and missing_checkpoint else self._probe_limit(REVIEW_BATCH)
+            due = sorted(self._recovery_waiting, reverse=True)[:budget]
+            self._recovery_waiting.difference_update(due)
+        if self._recovery_waiting:
+            self.scan["reason"] = "recoveringHistory"
+        self.scan["recovery_pending"] = len(self._recovery_waiting)
+        self.scan["total"] -= len(self._recovery_waiting)
         sample_mode = next((v[2].partition(":")[0] for v in observed.values() if v), None)
         # Separate queues allow new shots to jump ahead of unfinished history.
         fresh, history = deque(), deque()
         for path in sorted(paths, reverse=True):
-            if path not in cached:
+            if path not in cached and path not in self._recovery_waiting:
                 if path in new_paths or (path not in records and path not in exclusions):
                     fresh.append(path)
                 else:
@@ -646,6 +672,8 @@ class SyncEngine:
                         cached.pop(p, None)
                         self.file_versions.pop(p, None)
                         self._observed_versions.pop(p, None)
+                    self._recovery_waiting.intersection_update(current)
+                    self.scan["recovery_pending"] = len(self._recovery_waiting)
                     self._review_pending.intersection_update(current)
                     self.scan.update(cached=len(cached), review_pending=len(self._review_pending))
                     self.scan["removed"] += len(unexpected_removal)
@@ -713,7 +741,7 @@ class SyncEngine:
             unexpected_change = any(
                 p not in modified and self._version_changed(observed.get(p), v) for p, v in versions.items()
             )
-            if unexpected_change and cached and not self._has_card_serial():
+            if unexpected_change and (cached or self._recovery_waiting) and not self._has_card_serial():
                 # New evidence invalidates every unchecked proof for this card.
                 if target.source:
                     await run_io(invalidate_checkpoint, target)
@@ -722,6 +750,9 @@ class SyncEngine:
                     del self.file_versions[path]
                     self._observed_versions.pop(path, None)
                 history.extend(remaining)
+                history.extend(sorted(self._recovery_waiting, reverse=True))
+                self._recovery_waiting.clear()
+                self.scan["recovery_pending"] = 0
                 cached = {}
                 await run_io(self._recover_paths, target, records, paths)
                 self._review_pending.clear()
@@ -1080,7 +1111,8 @@ class SyncEngine:
 
     async def _save_scan(self, target):
         await run_io(save_checkpoint, target, self._scan_context, self.file_versions, self._observed_versions,
-                     self.state, self._review_pending, self._storage_reviewed)
+                     self.state, self._review_pending, self._storage_reviewed,
+                     self._listing, self._recovery_waiting)
 
     async def _download(self, cam: CanonCamera, target: BackupTarget, href: str, file_id: str, version, local_probe=None) -> tuple[Path | None, int, str]:
         dest = target.root / media_path(href)
@@ -1292,6 +1324,8 @@ class SyncEngine:
                 log.warning("跳过无效的相机文件路径：%r", href)
                 continue
             path = media_path(href)
+            if path in self._recovery_waiting:
+                continue
             if path not in self.file_versions and (self.syncing or self.phase in ("stopped", "incomplete")):
                 continue  # Not checked yet; do not mislabel old files as pending.
             verified = self.file_versions.get(path) is not None
